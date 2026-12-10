@@ -69,7 +69,8 @@ window.SD_MODULES.push({
 <table>
 <thead><tr><th>System (default config)</th><th>On partition (PA / PC)</th><th>Else (EL / EC)</th><th>Notes</th></tr></thead>
 <tbody>
-<tr><td>Cassandra, Riak, DynamoDB (default reads)</td><td>PA</td><td>EL</td><td>Tunable per request; stronger levels move toward PC/EC</td></tr>
+<tr><td>Cassandra, Riak (low consistency levels)</td><td>PA</td><td>EL</td><td>Tunable per request; stronger levels move toward PC/EC</td></tr>
+<tr><td>DynamoDB</td><td>PC for writes (one leader per partition); default reads PA</td><td>EL for default reads; EC with <code>ConsistentRead</code></td><td>Eventually consistent reads may hit any replica</td></tr>
 <tr><td>MongoDB (majority write concern)</td><td>PC</td><td>EC</td><td>Reads from secondaries make it EL</td></tr>
 <tr><td>etcd, ZooKeeper, Consul</td><td>PC</td><td>EC</td><td>Consensus on every write</td></tr>
 <tr><td>Google Spanner, CockroachDB</td><td>PC</td><td>EC</td><td>Pay commit latency for external consistency</td></tr>
@@ -101,7 +102,7 @@ window.SD_MODULES.push({
         "Partitions are not optional in a distributed system, so CAP is really a choice between consistency and availability while a partition lasts.",
         "CAP consistency means linearizability and CAP availability means every non-failing node answers, both stricter than everyday usage.",
         "PACELC adds the everyday trade-off: without a partition you still trade latency against consistency.",
-        "Consensus-based stores (etcd, ZooKeeper, Spanner) are PC/EC; Dynamo-style stores (Cassandra, default DynamoDB reads) are PA/EL, and most are tunable per request.",
+        "Consensus-based stores (etcd, ZooKeeper, Spanner) are PC/EC; Dynamo-style stores (Cassandra, Riak at low consistency levels) are PA/EL, and most are tunable per request.",
         "Choose consistency per feature: CP where inconsistency is irreversible (money, uniqueness, locks), AP where staleness is cheap (carts, feeds, counters)."
       ],
       quiz: [
@@ -126,7 +127,7 @@ window.SD_MODULES.push({
 <thead><tr><th>Model</th><th>Guarantee in one line</th><th>Typical implementation</th></tr></thead>
 <tbody>
 <tr><td>Linearizable</td><td>Behaves like one copy; once a write completes, every later read sees it</td><td>Single leader + consensus, quorum reads through leader</td></tr>
-<tr><td>Sequential</td><td>All clients see the same order of operations, consistent with each client's program order, but not necessarily real time</td><td>Total order broadcast; ZooKeeper writes</td></tr>
+<tr><td>Sequential</td><td>All clients see the same order of operations, consistent with each client's program order, but not necessarily real time</td><td>Total order broadcast; ZooKeeper (reads served by followers)</td></tr>
 <tr><td>Causal</td><td>Operations that are causally related are seen in the same order by everyone; concurrent ones may differ</td><td>Dependency tracking, vector clocks</td></tr>
 <tr><td>Session guarantees</td><td>Read-your-writes, monotonic reads, monotonic writes, writes-follow-reads, per client</td><td>Sticky routing, version tokens</td></tr>
 <tr><td>Eventual</td><td>If writes stop, all replicas eventually converge</td><td>Async replication, anti-entropy</td></tr>
@@ -139,22 +140,21 @@ window.SD_MODULES.push({
 <pre class="diagram">
 time ───────────────────────────────────────────────────────────▶
 
-Client A  ├──── write(x=1) ────┤
-Client B        ├─ read → 0 ─┤          (OK: overlaps the write)
-Client C               ├── read → 1 ──┤ (OK: write may have landed)
-Client D                                  ├─ read → 0 ─┤  FORBIDDEN
-                                    write acked before D started,
-                                    so D must see 1
-Client E                          ├─ read → 1 ─┤
-Client F                                        ├─ read → 0 ─┤
-                   FORBIDDEN: E already saw 1, F started after E ended
+Client A  ├────────────── write(x=1) ──────────────┤
+Client B     ├─ read → 0 ─┤              (OK: overlaps the write)
+Client C          ├─ read → 1 ─┤         (OK: write may have landed)
+Client D                          ├─ read → 0 ─┤
+           FORBIDDEN: C already saw 1 and D started after C ended,
+           even though the write has not been acknowledged yet
+Client E                                             ├─ read → 0 ─┤
+           FORBIDDEN: write acked before E started, so E must see 1
 </pre>
 <p class="caption">Reads that overlap a write may see old or new; after the write ends, or after anyone has seen the new value, the old value is forbidden.</p>
 
 <p>Linearizability is what you need for <strong>leader election, distributed locks, uniqueness constraints</strong> (two users must not both get the username "alice") and anything where a value read on one channel is acted on through another channel. The classic example from DDIA: Alice refreshes a sports page and sees the final score; Bob, next to her, refreshes and sees the game still in progress because his request hit a lagging replica. In a linearizable system that is impossible.</p>
 
 <h3>Sequential consistency</h3>
-<p>Sequential consistency (Lamport, 1979) drops the real-time requirement. There must be some single global order of all operations that every client agrees on and that respects each client's own program order, but that order may lag behind wall-clock time. Client D in the diagram could legally read 0 under sequential consistency, as long as everyone agrees D's read is ordered before the write. ZooKeeper offers roughly this for reads: writes are totally ordered through the leader, but a read served by a follower may be behind; you call <code>sync()</code> before a read when you need the latest value.</p>
+<p>Sequential consistency (Lamport, 1979) drops the real-time requirement. There must be some single global order of all operations that every client agrees on and that respects each client's own program order, but that order may lag behind wall-clock time. Clients D and E in the diagram could legally read 0 under sequential consistency, as long as everyone agrees their reads are ordered before the write (and C's read after it). ZooKeeper offers roughly this for reads: writes are totally ordered through the leader, but a read served by a follower may be behind; you call <code>sync()</code> before a read when you need the latest value.</p>
 
 <h3>Causal consistency</h3>
 <p>Causality captures "happened-before": if I read your post and then reply, my reply causally depends on your post. Causal consistency guarantees that <strong>anyone who sees the reply also sees the post</strong>. Operations with no causal relationship (two people posting independently) are <em>concurrent</em> and different replicas may show them in different orders.</p>
@@ -168,7 +168,7 @@ Dave's replica:    sees R, P missing   ✗ forbidden under causal
 Eve's replica:     sees neither yet    ✓ allowed (just stale)
 </pre>
 <p class="caption">Causal consistency forbids seeing an effect without its cause, but still permits staleness.</p>
-<p>Causal is the strongest model that remains available during a partition, which is why it is attractive for geo-replicated systems. MongoDB offers causally consistent sessions; research systems such as COPS showed how to do it at scale by tracking dependencies with each write.</p>
+<p>Causal consistency is, roughly, the strongest model that can remain available during a partition (Mahajan et al., 2011, proved this for a variant called real-time causal consistency), which is why it is attractive for geo-replicated systems. MongoDB offers causally consistent sessions; research systems such as COPS showed how to do it at scale by tracking dependencies with each write.</p>
 
 <h3>Session guarantees: what users actually notice</h3>
 <p>Many anomalies users complain about are fixed by per-client guarantees, which are far cheaper than global ones:</p>
@@ -329,7 +329,7 @@ P3:  c(1) ───────────────────────�
 <p>The cost is size: one entry per node (or per client, if clients act as actors) that has ever written the key. Riak uses "dotted version vectors" and prunes old entries; Amazon's Dynamo truncated vectors beyond about 10 entries, accepting rare false conflicts.</p>
 
 <h3>Hybrid logical clocks (HLC)</h3>
-<p>Logical clocks capture causality but have no relation to real time, so you cannot ask for "the state as of 10:00". HLC (Kulkarni et al., 2014) combines both: each timestamp is (l, c) where l is the largest physical time seen so far and c is a small counter for events within the same l. On each event, l = max(l, physical now, any received l); c increments if l did not change, otherwise resets to 0. The result stays within the clock skew bound of real time, fits in 64 bits, and still guarantees that if a → b then HLC(a) &lt; HLC(b). CockroachDB and YugabyteDB use HLCs to timestamp transactions, and MongoDB's cluster time is a similar hybrid.</p>
+<p>Logical clocks capture causality but have no relation to real time, so you cannot ask for "the state as of 10:00". HLC (Kulkarni et al., 2014) combines both: each timestamp is (l, c) where l is the largest physical time seen so far and c is a small counter for events within the same l. On each event, l = max(l, physical now, any received l); c resets to 0 when the local physical clock moves l forward, and otherwise becomes one more than the largest counter already seen with that l (its own, or the received one). The result stays within the clock skew bound of real time, fits in 64 bits, and still guarantees that if a → b then HLC(a) &lt; HLC(b). CockroachDB and YugabyteDB use HLCs to timestamp transactions, and MongoDB's cluster time is a similar hybrid.</p>
 
 <h3>Google TrueTime and commit-wait</h3>
 <p>Spanner takes a different route: make clock uncertainty explicit. Every datacenter has GPS receivers and atomic clocks; the TrueTime API returns an interval <code>TT.now() = [earliest, latest]</code> guaranteed to contain true time. The uncertainty ε is typically a few milliseconds (the 2012 paper reports roughly 1 to 7 ms).</p>
@@ -378,7 +378,7 @@ P3:  c(1) ───────────────────────�
       level: "Advanced",
       summary: "How a group of machines agrees on one value or one ordered log despite crashes, explained through Raft in detail, with Paxos, FLP and the practical uses of etcd, ZooKeeper and Consul.",
       body: `
-<p>Many problems in distributed systems reduce to getting several machines to agree: which node is the leader, whether a transaction committed, who holds a lock, what the cluster configuration is. If two nodes disagree, you get split brain: two leaders accepting writes, two clients both believing they hold a lock. <strong>Consensus</strong> is the formal name for agreement that survives crashes and message loss. It is the foundation of etcd (and therefore Kubernetes), ZooKeeper (Kafka's former controller and HBase), Consul, Spanner and CockroachDB.</p>
+<p>Many problems in distributed systems reduce to getting several machines to agree: which node is the leader, whether a transaction committed, who holds a lock, what the cluster configuration is. If two nodes disagree, you get split brain: two leaders accepting writes, two clients both believing they hold a lock. <strong>Consensus</strong> is the formal name for agreement that survives crashes and message loss. It is the foundation of etcd (and therefore Kubernetes), ZooKeeper (HBase, and Kafka's metadata store before KRaft), Consul, Spanner and CockroachDB.</p>
 
 <h3>The consensus problem</h3>
 <p>A set of processes each propose a value; they must decide on one. A correct algorithm guarantees:</p>
@@ -518,7 +518,7 @@ log.Println("I am the leader; starting scheduling loop")
       level: "Advanced",
       summary: "How leaderless Dynamo-style stores use N, R and W to trade consistency for latency and availability, how they repair divergent replicas, and how they resolve conflicting writes.",
       body: `
-<p>Leader-based replication (see Replication in the Databases module) funnels every write through one node, which is simple but makes the leader a bottleneck and a failover risk. Amazon's 2007 Dynamo paper popularized the alternative used by Cassandra, Riak, ScyllaDB and DynamoDB's internals: <strong>leaderless replication</strong>, where a client (or a coordinator acting for it) sends each write to several replicas in parallel and each read to several replicas, and overlap between the two sets provides freshness. This lesson covers the quorum arithmetic, the repair machinery that makes replicas converge, and what happens when two writes conflict.</p>
+<p>Leader-based replication (see Replication in the Databases module) funnels every write through one node, which is simple but makes the leader a bottleneck and a failover risk. Amazon's 2007 Dynamo paper popularized the alternative used by Cassandra, Riak, ScyllaDB and Voldemort: <strong>leaderless replication</strong>, where a client (or a coordinator acting for it) sends each write to several replicas in parallel and each read to several replicas, and overlap between the two sets provides freshness. This lesson covers the quorum arithmetic, the repair machinery that makes replicas converge, and what happens when two writes conflict.</p>
 
 <h3>N, R and W</h3>
 <ul>
@@ -550,7 +550,7 @@ log.Println("I am the leader; starting scheduling loop")
 <tr><td>5 / 3 / 3</td><td>Yes</td><td>Tolerates 2 replicas down for both operations</td><td>Higher durability needs</td></tr>
 </tbody>
 </table>
-<p>Quorums also help tail latency. The coordinator contacts all N replicas and waits only for the fastest W (or R). If each replica's p99 is 20 ms but its median is 2 ms, waiting for 2 of 3 responses hides one slow replica: the read completes at roughly the second-fastest response time, not the slowest.</p>
+<p>Quorums also help tail latency. The coordinator sends each write to all N replicas (Dynamo does the same for reads) and waits only for the fastest W (or R); Cassandra reads contact R replicas and use speculative retry to an extra replica when one is slow. If each replica's p99 is 20 ms but its median is 2 ms, waiting for 2 of 3 responses hides one slow replica: the read completes at roughly the second-fastest response time, not the slowest.</p>
 <p>In multi-datacenter Cassandra, <code>LOCAL_QUORUM</code> applies the quorum within the coordinator's datacenter only (2 of 3 local replicas), avoiding a cross-region round trip while other regions receive the write asynchronously.</p>
 
 <div class="callout warn">
@@ -568,7 +568,7 @@ log.Println("I am the leader; starting scheduling loop")
                     └──────── hinted handoff ──────▶ B
 </pre>
 <p class="caption">Sloppy quorum: writes land on stand-in nodes and are handed back when the home replicas return.</p>
-<p>This maximizes write availability (Dynamo's shopping cart never refuses an add), but a read with R = 2 from A, B, C could miss the write entirely because it lives on D and E. Sloppy quorums are a durability guarantee, not a consistency one. Cassandra stores hints for a limited window (3 hours by default); a node down longer needs full repair.</p>
+<p>This maximizes write availability (Dynamo's shopping cart never refuses an add), but a read with R = 2 from A, B, C could miss the write entirely because it lives on D and E. Sloppy quorums are a durability guarantee, not a consistency one. Cassandra uses hinted handoff but not sloppy quorums: hints do not count toward the consistency level (except <code>ANY</code>), and are kept only for a limited window (3 hours by default); a node down longer needs full repair.</p>
 
 <h3>Read repair and anti-entropy</h3>
 <p>Replicas diverge through dropped messages, expired hints and node outages. Two mechanisms pull them back together:</p>
@@ -630,11 +630,11 @@ a.merge(b)              # merging again changes nothing
 <p>A <strong>PN-counter</strong> pairs two G-counters (increments and decrements). Other CRDTs include OR-sets (add/remove sets where a concurrent add wins), LWW-registers and sequence CRDTs used by collaborative editors. Riak ships CRDT data types, Redis Enterprise uses CRDTs for active-active replication, and the collaborative-editor case study uses them for text.</p>
 
 <div class="callout example">
-<p><strong>Worked example:</strong> A like-counter service handles 200,000 increments/s at peak across 3 regions, N = 3 per region. Using W = 1, R = 1 with a G-counter per post (one slot per region, plus per-node slots inside a region) gives single-digit millisecond writes and never loses an increment, even during a cross-region partition. Reads may lag by a second, which nobody notices on a like count. The same design with LWW integers would undercount whenever two regions increment the same hot post within the replication delay, which for a viral post is constantly.</p>
+<p><strong>Worked example:</strong> A like-counter service handles 200,000 increments/s at peak across 3 regions, N = 3 per region. Using W = 1, R = 1 with a G-counter per post (one slot per region, plus per-node slots inside a region) gives single-digit millisecond writes and never loses an increment to a conflicting concurrent update, even during a cross-region partition. (With W = 1 an increment can still be lost if the one replica holding it dies before replicating; that is the durability price of W = 1.) Reads may lag by a second, which nobody notices on a like count. The same design with LWW integers would undercount whenever two regions increment the same hot post within the replication delay, which for a viral post is constantly.</p>
 </div>
 
 <div class="callout tip">
-<p><strong>Interview tip:</strong> When you propose Cassandra or DynamoDB, state N, R and W and justify them: "N = 3, QUORUM reads and writes, so we tolerate one replica down and always read the latest acknowledged write; for the view counter we use ONE because staleness is harmless." Then mention how replicas heal: read repair plus scheduled anti-entropy repair.</p>
+<p><strong>Interview tip:</strong> When you propose Cassandra (or another Dynamo-style store), state N, R and W and justify them: "N = 3, QUORUM reads and writes, so we tolerate one replica down and always read the latest acknowledged write; for the view counter we use ONE because staleness is harmless." Then mention how replicas heal: read repair plus scheduled anti-entropy repair.</p>
 </div>
 `,
       takeaways: [
@@ -826,7 +826,7 @@ SELECT gid, prepared, owner FROM pg_prepared_xacts;
 UPDATE jobs
 SET    state = 'running', owner = :worker, fence = :token
 WHERE  id = :job_id
-  AND  fence &lt; :token;          -- reject stale lock holders
+  AND  fence &lt;= :token;         -- reject stale lock holders
 -- 0 rows updated → this worker's lease is stale; stop immediately
 </code></pre>
 <div class="callout warn">
@@ -860,7 +860,7 @@ WHERE  id = :job_id
 <p class="caption">SWIM: direct probe, indirect probes through k peers, then suspicion before declaring death.</p>
 <p>Indirect probes filter out failures of the A-to-B path (a gray failure between two nodes should not kill B), and the suspicion phase gives a paused node time to refute. Each node sends a constant number of messages per period regardless of cluster size.</p>
 <div class="callout example">
-<p><strong>Worked example (convergence math):</strong> With push gossip where each informed node tells f = 3 random peers per round, the informed population grows by up to a factor of about (1 + f) = 4 per round while most nodes are still uninformed. For N = 10,000 nodes, log<sub>4</sub>(10,000) ≈ 6.6, so the news reaches most of the cluster in about 7 rounds, and a few more rounds mop up stragglers (classic analysis gives about log N + ln N rounds for fanout 1). At a 200 ms gossip interval, a membership change reaches essentially all 10,000 nodes in roughly 2 to 3 seconds, while each node sends only 3 messages per round: 15 per second, versus 50,000 per second per node for all-to-all heartbeats at 5 per second.</p>
+<p><strong>Worked example (convergence math):</strong> With push gossip where each informed node tells f = 3 random peers per round, the informed population grows by up to a factor of about (1 + f) = 4 per round while most nodes are still uninformed. For N = 10,000 nodes, log<sub>4</sub>(10,000) ≈ 6.6, so the news reaches most of the cluster in about 7 rounds, and a few more rounds mop up stragglers (classic analysis gives about log<sub>2</sub> N + ln N rounds for fanout 1). At a 200 ms gossip interval, a membership change reaches essentially all 10,000 nodes in roughly 2 to 3 seconds, while each node sends only 3 messages per round: 15 per second, versus 50,000 per second per node for all-to-all heartbeats at 5 per second.</p>
 </div>
 
 <h3>Leases</h3>

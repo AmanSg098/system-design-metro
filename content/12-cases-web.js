@@ -161,7 +161,7 @@ code = encode(scramble(1_000_001))
 <ul>
 <li><strong>Redis cache-aside</strong> with LRU eviction in front of the store. Hit rates above 90% are realistic because clicks are concentrated on recent and viral links. Entries carry a TTL so status changes propagate; deletes also invalidate the key explicitly.</li>
 <li><strong>Negative caching:</strong> cache "not found" for a short time so scanners hammering random codes do not reach the database. A Bloom filter of existing codes is an alternative (see <em>Data processing › Probabilistic data structures</em>).</li>
-<li><strong>Edge caching:</strong> even with 302 we may let a CDN cache the redirect for 30–60 seconds (<code>s-maxage</code>). A viral link then costs one origin request per edge location per minute. Clicks are still counted by shipping CDN logs into the analytics pipeline instead of from the origin.</li>
+<li><strong>Edge caching:</strong> even with 302 we may let a CDN cache the redirect for 30–60 seconds. That requires a shared-cache directive such as <code>Cache-Control: public, s-maxage=60</code> instead of the <code>private</code> shown in the API example, which forbids CDN caching. A viral link then costs one origin request per edge location per minute. Clicks are still counted by shipping CDN logs into the analytics pipeline instead of from the origin.</li>
 <li><strong>Stateless redirect servers</strong> behind a load balancer, deployed in several regions with the links store replicated globally. Reads tolerate replication lag of seconds; a just-created link that misses in a remote region falls back to the home region.</li>
 </ul>
 
@@ -363,12 +363,12 @@ followers (followee_id, follower_id, created_at)
                             └───────────────┘
 </pre>
 <p class="caption">Bytes go client → object storage → workers → CDN; the API tier only handles small JSON requests and events.</p>
-<p><strong>Upload flow.</strong> (1–2) The client asks for an upload slot; the API authenticates the user, checks quotas, and signs a URL that allows exactly one <code>PUT</code> of an image type up to a maximum size, valid for 15 minutes. (3) The client uploads directly to the raw bucket, with retries or multipart upload on poor mobile networks. (4) The client finalizes; the API verifies the object exists (and its checksum), inserts the <code>photos</code> row with status <code>processing</code>, and (5) publishes an event. (6–7) Workers produce variants, update the row to <code>ready</code>, and emit <code>photo.ready</code>, which triggers feed fan-out and notifications.</p>
+<p><strong>Upload flow.</strong> (1–2) The client asks for an upload slot; the API authenticates the user, checks quotas, and signs a URL that allows exactly one <code>PUT</code> of the declared image type and byte length, valid for 15 minutes. (3) The client uploads directly to the raw bucket, with retries or multipart upload on poor mobile networks. (4) The client finalizes; the API verifies the object exists (and its checksum), inserts the <code>photos</code> row with status <code>processing</code>, and (5) publishes an event. (6–7) Workers produce variants, update the row to <code>ready</code>, and emit <code>photo.ready</code>, which triggers feed fan-out and notifications.</p>
 <p><strong>View flow.</strong> The app fetches metadata JSON from the API (served largely from a Redis cache of hot photo objects) and then loads image URLs from the CDN. Image URLs are <strong>immutable</strong> — a new edit produces a new key — so they can carry year-long cache lifetimes and never need purging except on delete.</p>
 
 <h3>6. Deep dives</h3>
 <h4>Deep dive 1: why presigned uploads</h4>
-<p>Proxying 2 MB uploads through application servers means 3,500 slow, long-lived connections per second holding memory and threads, ~7 GB/s of ingress through our fleet, and paying for that bandwidth twice. Presigned URLs let object storage — built for exactly this — absorb the bytes, while the app tier stays small and stateless. The signature encodes the bucket, key, method, content type, size limit and expiry, so the client cannot upload elsewhere or upload a 5 GB file. Two follow-ups are worth mentioning: <strong>orphaned uploads</strong> (the client uploaded but never finalized) are cleaned up by a bucket lifecycle rule that deletes raw objects older than a day with no matching row; and <strong>resumable uploads</strong> for large files use multipart upload, where each part is signed separately and retried independently.</p>
+<p>Proxying 2 MB uploads through application servers means 3,500 slow, long-lived connections per second holding memory and threads, ~7 GB/s of ingress through our fleet, and paying for that bandwidth twice. Presigned URLs let object storage — built for exactly this — absorb the bytes, while the app tier stays small and stateless. The signature covers the bucket, key, method, expiry and signed headers such as content type and exact content length (a presigned POST policy can instead enforce a size range), so the client cannot upload elsewhere or upload a 5 GB file. Two follow-ups are worth mentioning: <strong>orphaned uploads</strong> (the client uploaded but never finalized) are cleaned up because lifecycle rules see only object age, prefix and tags, never our database: uploads land under a staging prefix, finalize copies or tags the object as committed, and a lifecycle rule expires untagged staging objects after a day (or a sweeper job deletes objects with no matching row); and <strong>resumable uploads</strong> for large files use multipart upload, where each part is signed separately and retried independently.</p>
 
 <h4>Deep dive 2: the image processing pipeline</h4>
 <p>Workers consume <code>photo.uploaded</code> events and run a fixed sequence of steps:</p>
@@ -497,7 +497,7 @@ followers (followee_id, follower_id, created_at)
 <li>Posts: 150M / 86,400 ≈ <strong>1,700 posts/s</strong>, about <strong>5,000/s</strong> at peak.</li>
 <li>Fan-out on write: 150M posts × 200 followers = 30 billion feed insertions/day ≈ <strong>350,000 inserts/s</strong> average and about <strong>1 million/s</strong> at peak. That is the price of precomputing feeds.</li>
 <li>The celebrity problem: one post by an account with 100 million followers is 100 million insertions on its own — at 1M inserts/s of total capacity, it would monopolize the whole fan-out fleet for 100 seconds.</li>
-<li>Feed cache size: keep the latest <strong>800</strong> entries per user (Twitter has publicly described keeping a bounded list of roughly this size per home timeline). Each entry is a post id plus author id, 16 bytes, plus sorted-set overhead of roughly 4× → ~64 bytes × 800 ≈ <strong>50 KB per user</strong>. For 300M active users: 300M × 50 KB ≈ <strong>15 TB</strong> of RAM. With 64 GB usable per Redis node and 2 replicas, that is ~235 primaries and ~700 nodes in total — large but realistic. Caching only users active in the last 30 days, and storing compact encodings, cuts this substantially.</li>
+<li>Feed cache size: keep the latest <strong>800</strong> entries per user (Twitter has publicly described keeping a bounded list of roughly this size per home timeline). Each entry is a post id plus its 8-byte score, 16 bytes, plus sorted-set overhead of roughly 4× → ~64 bytes × 800 ≈ <strong>50 KB per user</strong>. For 300M active users: 300M × 50 KB ≈ <strong>15 TB</strong> of RAM. With 64 GB usable per Redis node and 2 replicas, that is ~235 primaries and ~700 nodes in total — large but realistic. Caching only users active in the last 30 days, and storing compact encodings, cuts this substantially.</li>
 <li>Post objects: 150M/day × ~1 KB ≈ 150 GB/day; a hot-post cache of the last day or two fits in a few hundred GB of Redis or Memcached.</li>
 </ul>
 
@@ -587,14 +587,15 @@ Redis:
 
 <h4>Deep dive 2: the feed cache in Redis</h4>
 <pre><code data-lang="text"># fan-out worker, pipelined for a batch of followers
-ZADD   feed:42  1765357643000  1866301447382401024    # score, member
+ZADD   feed:42  1796894043000  1866301447382401024    # score, member
 ZREMRANGEBYRANK feed:42 0 -801          # keep newest 800
 
 # read the first page (newest 50 ids, then filter/merge/rank)
 ZREVRANGE feed:42 0 49
 
 # next page: entries strictly older than the cursor timestamp
-ZREVRANGEBYSCORE feed:42 (1765354800000 -inf LIMIT 0 50
+ZREVRANGEBYSCORE feed:42 (1796891400000 -inf LIMIT 0 50
+# (Redis 6.2+ also offers ZRANGE ... BYSCORE REV / ZRANGE ... REV)
 </code></pre>
 <p>Using the creation time in milliseconds as the score makes ordering and cursors trivial. (Why not the 64-bit post id itself? Redis scores are double-precision floats, which represent integers exactly only up to 2<sup>53</sup>, so large Snowflake ids would lose precision; ties on the same millisecond are broken by member, and the cursor carries both score and id.) The feed cache is sharded by <code>user_id</code> across a Redis cluster with replicas. It is a <strong>cache, not the source of truth</strong>: if a node is lost, affected users' feeds are rebuilt on demand by pulling from <code>user_posts</code> of their followees — the same code path used for inactive users. That rebuild is expensive (a pull over ~200 authors), so rebuild requests are rate limited and coalesced to avoid a thundering herd after a failover. Users scrolling past 800 entries fall back to the pull path, which is acceptable because very few scroll that far.</p>
 
@@ -728,7 +729,7 @@ Cache-Control: public, max-age=300
 }
 
 POST /v1/search-log            (fire-and-forget, batched by the client)
-{ "query": "how to bake bread", "locale": "en-US", "ts": 1765330000, "selected_suggestion": 3 }
+{ "query": "how to bake bread", "locale": "en-US", "ts": 1796866000, "selected_suggestion": 3 }
 </code></pre>
 <p>The prefix is normalized before lookup (lowercase, Unicode normalization, trimmed and collapsed whitespace), so <code>"How  To B"</code> and <code>"how to b"</code> hit the same cache entry. Responses for the global (non-personalized) suggestions are <strong>public and cacheable</strong> — that single header is one of the biggest scaling levers in the design.</p>
 
@@ -1088,7 +1089,7 @@ def near_duplicate(a: int, b: int, k: int = 3) -&gt; bool:
 <li><strong>"How do you crawl JavaScript-heavy sites?"</strong> A separate rendering tier with headless browsers for pages that need it; it costs one to two orders of magnitude more CPU per page, so apply it selectively.</li>
 <li><strong>"How do you keep news fresh within minutes?"</strong> Dedicated high-priority frontier for known news hosts, RSS and sitemap polling, and push protocols where sites support them.</li>
 <li><strong>"How would you crawl from multiple regions?"</strong> Assign hosts to the region nearest their servers to reduce latency.</li>
-<li><strong>"How do you scale to 10 billion pages a month?"</strong> More nodes on the ring; the design has no central bottleneck except the seen-set and URL table, both partitioned by host.</li>
+<li><strong>"How do you scale to 10 billion pages a month?"</strong> More nodes on the ring: the frontier and seen-set are partitioned by host, and the URL table is a horizontally scaled wide-column store keyed by URL hash, so there is no central bottleneck.</li>
 </ul>
 <div class="callout tip">
 <p><strong>Interview tip:</strong> Most candidates draw a queue between "fetch" and "parse" and stop. Draw the two-layer frontier — priority front queues, one-host-per-queue back queues and a timing heap — and explain how it enforces politeness. That is the part that shows you understand crawling.</p>
@@ -1239,7 +1240,7 @@ inbox         (user_id, created_at DESC, notification_id, rendered, read_at)
 
 -- Redis
 idem:{key}            → notification_id    TTL 24 h
-cap:{user}:{cat}:{day} → counter           TTL 48 h   (frequency caps)
+cap:{user}:{cat}:{window} → counter        TTL 2× window (day or hour caps)
 sched:{minute_bucket} → set of notification_ids due in that minute
 </code></pre>
 
@@ -1310,7 +1311,7 @@ sched:{minute_bucket} → set of notification_ids due in that minute
 </code></pre>
 
 <h4>Deep dive 3: preferences, frequency caps and quiet hours</h4>
-<p>The processor applies policy in a fixed order. <strong>Category rules</strong> first: security and essential transactional messages (password reset, receipts) generally bypass marketing opt-outs, while marketing requires explicit consent where the law demands it, and every marketing email carries an unsubscribe link that writes straight into preferences. Then <strong>per-channel preferences</strong> and verified contact details (no SMS to an unverified phone). Then <strong>frequency caps</strong>: for example at most 3 marketing pushes per user per day and 1 SMS per category per hour, enforced with Redis counters keyed by user, category and day. Then <strong>quiet hours</strong>: a non-urgent notification due at 23:30 in the user's time zone is deferred to the scheduler for 08:00. Finally, a global <strong>per-user circuit breaker</strong> — say no more than 50 notifications per user per hour of any kind — catches bugs such as a retry loop or a misconfigured trigger before they spam users. Preferences are read on every notification, so they are cached with short TTLs and invalidated on change.</p>
+<p>The processor applies policy in a fixed order. <strong>Category rules</strong> first: security and essential transactional messages (password reset, receipts) generally bypass marketing opt-outs, while marketing requires explicit consent where the law demands it, and every marketing email carries an unsubscribe link that writes straight into preferences. Then <strong>per-channel preferences</strong> and verified contact details (no SMS to an unverified phone). Then <strong>frequency caps</strong>: for example at most 3 marketing pushes per user per day and 1 SMS per category per hour, enforced with Redis counters keyed by user, category and time window (a day bucket for the daily cap, an hour bucket for the hourly one). Then <strong>quiet hours</strong>: a non-urgent notification due at 23:30 in the user's time zone is deferred to the scheduler for 08:00. Finally, a global <strong>per-user circuit breaker</strong> — say no more than 50 notifications per user per hour of any kind — catches bugs such as a retry loop or a misconfigured trigger before they spam users. Preferences are read on every notification, so they are cached with short TTLs and invalidated on change.</p>
 
 <h4>Deep dive 4: scheduling and campaigns</h4>
 <p>Scheduled notifications are stored with their due time and indexed into <strong>minute buckets</strong> (<code>sched:2026-12-11T08:00</code>). A scheduler, run as a few instances with leader election or with bucket ownership divided among instances, scans the current bucket each minute and publishes due notifications to the incoming topics. Time-zone-aware sends ("10:00 local") expand into one bucket per time zone. <strong>Campaigns</strong> are a different shape: one request targeting tens of millions of users. A campaign job pages through the segment (from the data warehouse or a user index), creates notifications in batches and enqueues them at the campaign's <code>max_rate_per_s</code> into the low-priority lane. Throttling a campaign protects not only providers but also our own backend — a push campaign makes millions of users open the app within minutes.</p>

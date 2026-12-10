@@ -156,7 +156,7 @@ CREATE TABLE device_cursors (          -- per-device sync state
 
 <h4>6d. Multi-device sync and end-to-end encryption</h4>
 <p>Each device keeps its own <code>delivered_seq</code> per conversation. On reconnect the client sends all its cursors in one <code>/v1/sync</code> call. The server returns the missing messages for conversations whose <code>last_seq</code> is ahead, paged so that a phone that was off for a week does not receive a 50 MB response. Messages sent from Alice's phone are also delivered to Alice's laptop, because her laptop is just another device in the session table.</p>
-<p>With end-to-end encryption (the Signal protocol, which WhatsApp publicly adopted), each device has its own identity key. A message is encrypted <strong>separately for each recipient device</strong>, so the sender's client effectively does the device fan-out and the server stores and routes opaque ciphertext. Groups use "sender keys" so that a message is encrypted once with a group key and only the key distribution is per device. The consequences for the design are real: the server cannot search, index or moderate content, and new devices cannot simply download old history unless the user does a device-to-device transfer or uses an encrypted backup. WhatsApp has publicly stated that it deletes messages from its servers once they are delivered and keeps undelivered ones for a limited time, so its "message store" is closer to a delivery queue than an archive.</p>
+<p>With end-to-end encryption (the Signal protocol, which WhatsApp publicly adopted), each device has its own identity key. A message is encrypted <strong>separately for each recipient device</strong>, so the sender's client effectively does the device fan-out and the server stores and routes opaque ciphertext. Groups use "sender keys": each sender encrypts a group message once with its own sender key, and only distributing that key (over the pairwise sessions) is per device. The consequences for the design are real: the server cannot search, index or moderate content, and new devices cannot simply download old history unless the user does a device-to-device transfer or uses an encrypted backup. WhatsApp has publicly stated that it deletes messages from its servers once they are delivered and keeps undelivered ones for a limited time, so its "message store" is closer to a delivery queue than an archive.</p>
 
 <h3>7. Bottlenecks, failure modes and trade-offs</h3>
 <ul>
@@ -280,7 +280,7 @@ Content-MD5: Q2hlY2sgSW50ZWdyaXR5IQ==
 → 200 { "received": 17 }
 
 GET /v1/uploads/up_9x2                     (after a dropped connection)
-→ 200 { "receivedChunks": [0,1,2,...,16,18], "missing": [17,19,...] }
+→ 200 { "receivedChunks": [0,1,2,...,17], "missing": [18,19,...] }
 
 POST /v1/uploads/up_9x2/complete
 { "title": "Road trip", "visibility": "public" }
@@ -513,7 +513,7 @@ POST /v1/trips/t_77/cancel     → 200 { "state": "CANCELLED", "fee": 0 }
 <h3>4. Data model</h3>
 <ul>
 <li><strong>Live driver index</strong> (in memory, per city shard): <code>cellId → set of driverIds</code> and <code>driverId → {lat, lng, cellId, state, vehicleType, lastSeen}</code>. Not durable; it rebuilds itself from the update stream within seconds.</li>
-<li><strong>Driver status</strong> (strongly consistent DB): <code>driver_id, state (OFFLINE | AVAILABLE | OFFERED | ON_TRIP), current_trip_id, version</code>. This is the source of truth for assignment, separate from the lossy location index.</li>
+<li><strong>Driver status</strong> (strongly consistent DB): <code>driver_id, state (OFFLINE | AVAILABLE | OFFERED | ON_TRIP), current_trip_id, offer_expires_at, version</code>. This is the source of truth for assignment, separate from the lossy location index.</li>
 <li><strong>Trips</strong> (relational, partitioned by city): <code>trip_id, rider_id, driver_id, state, pickup, dropoff, quote_id, fare, surge, created_at, version</code>, with a unique partial index ensuring one active trip per rider.</li>
 <li><strong>Location history</strong>: Kafka into a wide-column or time-series store keyed by <code>(driver_id, day)</code>, plus per-trip route points used to compute the final fare.</li>
 </ul>
@@ -554,7 +554,7 @@ POST /v1/trips/t_77/cancel     → 200 { "state": "CANCELLED", "fee": 0 }
 <tr><td>H3 hexagons</td><td>Hierarchical hexagonal grid (open-sourced by Uber)</td><td>Every neighbour is equidistant; easy k-ring searches; clean multi-resolution</td><td>Hexagons do not subdivide perfectly into children</td></tr>
 </tbody>
 </table>
-<p>We choose <strong>H3 at resolution 9</strong> (cells of about 0.1 km², edges of roughly 175 m) for driver lookup and a coarser resolution for surge. A search starts with the pickup cell plus its first ring (7 cells) and expands ring by ring until it has enough candidates, for example 10 available drivers, or reaches a radius cap.</p>
+<p>We choose <strong>H3 at resolution 9</strong> (cells averaging about 0.1 km², edges of roughly 200 m) for driver lookup and a coarser resolution for surge. A search starts with the pickup cell plus its first ring (7 cells) and expands ring by ring until it has enough candidates, for example 10 available drivers, or reaches a radius cap.</p>
 <pre><code data-lang="python">def nearby_available(pickup_lat, pickup_lng, want=10, max_k=5):
     origin = h3.latlng_to_cell(pickup_lat, pickup_lng, 9)
     found = []
@@ -808,7 +808,7 @@ UPDATE driver_status SET state = 'ON_TRIP'
 <h4>6c. Session servers, failover and durability</h4>
 <p>Routing every editor of a document to one server makes that server the single writer, but single writers fail. The safeguards:</p>
 <ul>
-<li><strong>Leases with fencing.</strong> S3 holds a lease on <code>d_5</code> with an epoch number. If S3 stalls and the lease expires, S7 takes over with a higher epoch. The op log's unique <code>(doc_id, rev)</code> key rejects any late write from the old owner.</li>
+<li><strong>Leases with fencing.</strong> S3 holds a lease on <code>d_5</code> with an epoch number. If S3 stalls and the lease expires, S7 takes over with a higher epoch. The op log's unique <code>(doc_id, rev)</code> key means two owners can never commit the same revision, so history cannot fork; making each append conditional on the current epoch rejects a late write from the old owner outright.</li>
 <li><strong>Ack after durable append.</strong> The author gets an ack only after the op is in the log. On failover, S7 rebuilds from the snapshot plus the log; clients reconnect, compare revisions, and resend unacked ops, which are deduplicated by <code>opId</code>.</li>
 <li><strong>Load balance</strong> by moving cold documents off busy servers; a document with no connections is evicted from memory after a snapshot.</li>
 </ul>
@@ -990,6 +990,7 @@ ZREVRANGE lb:{g42}:weekly:2026-W50 0 99 WITHSCORES      # top 100
 ZREVRANGE lb:{g42}:weekly:2026-W50 1199 1209 WITHSCORES # 5 above, 5 below
 ZCOUNT    lb:{g42}:weekly:2026-W50 (4870 +inf     # players strictly ahead
 ZCARD     lb:{g42}:weekly:2026-W50                # total players
+# Redis 6.2+ deprecates ZREVRANGE in favour of ZRANGE ... REV (both still work)
 </code></pre>
 <p>"Around me" is two calls: <code>ZREVRANK</code> to find rank r, then <code>ZREVRANGE r-5 r+5</code>, clamped at 0. Both are O(log N + M).</p>
 <div class="callout warn">
@@ -1011,11 +1012,11 @@ ZCARD     lb:{g42}:weekly:2026-W50                # total players
 <thead><tr><th>Strategy</th><th>Top-N</th><th>A player's rank</th><th>Problems</th></tr></thead>
 <tbody>
 <tr><td>Partition by score range (shard 0: 0 to 999, shard 1: 1,000 to 4,999, ...)</td><td>Read the highest shard only</td><td>ZCARD of all higher shards + local ZREVRANK</td><td>Uneven, shifting distribution; players move between shards as scores rise (non-atomic remove plus add)</td></tr>
-<tr><td>Partition by hash of user ID</td><td>Scatter: top N from each shard, merge</td><td>Scatter: sum of ZCOUNT(score, +inf) across shards</td><td>Every rank query touches every shard</td></tr>
+<tr><td>Partition by hash of user ID</td><td>Scatter: top N from each shard, merge</td><td>Scatter: sum of <code>ZCOUNT key (score +inf</code> (strictly higher) across shards, plus one</td><td>Every rank query touches every shard</td></tr>
 <tr><td>Separate boards by region or bracket</td><td>Local</td><td>Local</td><td>No single global ranking</td></tr>
 </tbody>
 </table>
-<p>We choose <strong>hash partitioning</strong> with a small number of shards (say 8). Writes spread evenly and never move between shards. Top-N is a merge of 8 × 100 entries, cached for a second. A rank query fans out 8 <code>ZCOUNT</code> calls in parallel, each O(log N); at 30,000 reads/s that is 240,000 cheap operations per second across 8 primaries and their replicas, which is comfortable. Score-range partitioning is attractive when nearly all reads are "top N", but its rebalancing pain usually outweighs the benefit. Note that in Redis Cluster, a multi-key Lua script must use hash tags (the <code>{g42}</code> in the key) so all keys share a slot, which also means one game's boards share a node; that is another reason to keep each board as its own sharded keyspace rather than relying on one script for everything.</p>
+<p>We choose <strong>hash partitioning</strong> with a small number of shards (say 8). Writes spread evenly and never move between shards. Top-N is a merge of 8 × 100 entries, cached for a second. A rank query fans out 8 <code>ZCOUNT</code> calls in parallel, each O(log N); at 30,000 reads/s that is 240,000 cheap operations per second across 8 primaries and their replicas, which is comfortable. Score-range partitioning is attractive when nearly all reads are "top N", but its rebalancing pain usually outweighs the benefit. Note that in Redis Cluster, multi-key commands and Lua scripts need all their keys in one slot, which is what the hash tag (the <code>{g42}</code> in the key) does; but a shared tag also pins every key of game g42 to one node, which defeats sharding. So give each hash shard its own tag (for example <code>lb:{g42:s3}:weekly:2026-W50</code>) so shards spread across nodes, while a shard's daily, weekly and all-time keys still share a slot for <code>ZUNIONSTORE</code>; cross-shard merging happens in the API tier.</p>
 
 <h4>6d. Periodic boards, durability and recovery</h4>
 <p>Each result updates every board it belongs to: <code>lb:{g42}:daily:2026-12-10</code>, <code>lb:{g42}:weekly:2026-W50</code> and <code>lb:{g42}:alltime</code>. Daily keys get an <code>EXPIRE</code> of a few days. When a period closes, an archiver copies the final standings into <code>board_history</code> (the top 10,000 exactly, and each player's final rank, which a batch job can compute by sorting the database table) and emits a "period closed" event for rewards. Weekly boards can alternatively be built from dailies with <code>ZUNIONSTORE</code>, which trades fewer writes for a periodic heavy computation.</p>
@@ -1057,7 +1058,7 @@ ZCARD     lb:{g42}:weekly:2026-W50                # total players
           answer: 3,
           explain: "At-least-once consumers will replay events. An absolute write is idempotent; an increment is not unless separately deduplicated." },
         { q: "With hash-partitioned leaderboard shards, how do you compute one player's exact global rank?",
-          options: ["Sum ZCOUNT(score, +inf) across all shards and add one", "ZREVRANK on the player's own shard", "Read the top 100 of each shard", "It cannot be computed exactly"],
+          options: ["Sum the counts of strictly higher scores (ZCOUNT with an exclusive minimum) across all shards and add one", "ZREVRANK on the player's own shard", "Read the top 100 of each shard", "It cannot be computed exactly"],
           answer: 0,
           explain: "Players ahead of you can be on any shard, so you count strictly higher scores on every shard in parallel; your own shard's rank is only a local rank." },
         { q: "Why can't you simply multiply score by 10^10 and add a timestamp to break ties for scores up to 10 million?",

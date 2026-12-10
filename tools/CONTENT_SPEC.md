@@ -88,6 +88,6 @@ Allowed tag names, exhaustively: h3 h4 p ul ol li strong em code br hr sub sup a
 ## Validate before you finish
 
 ```bash
-node /Users/rentalplaza/system-design-course/tools/validate.js /Users/rentalplaza/system-design-course/content/<your-file>.js
+node /Users/rentalplaza/system-design-course/tools/validate.cjs /Users/rentalplaza/system-design-course/content/<your-file>.js
 ```
 Fix every ERROR and re-run until it prints `OK`. Warnings about length should also be addressed.

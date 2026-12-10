@@ -1,0 +1,13 @@
+{
+  "name": "system-design-metro",
+  "version": "1.0.0",
+  "private": true,
+  "description": "A free, complete system design course as a static, SEO-friendly website.",
+  "type": "module",
+  "scripts": {
+    "build": "node build.mjs",
+    "validate": "node tools/validate.cjs content/*.js",
+    "dev": "node build.mjs && node tools/serve.mjs"
+  },
+  "engines": { "node": ">=18" }
+}

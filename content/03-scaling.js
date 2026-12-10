@@ -18,7 +18,7 @@ window.SD_MODULES.push({
 <p>Vertical scaling means moving to a machine with more CPU cores, more RAM, faster disks or a faster NIC. On a cloud provider it is often a stop, resize, start operation measured in minutes. Nothing in your code changes: no distributed coordination, no new failure modes, no network hops between components. For many workloads, especially relational databases, it is the right first move.</p>
 <p>But it has three limits:</p>
 <ul>
-  <li><strong>A ceiling.</strong> The largest general-purpose cloud instances top out at a few hundred vCPUs and a few TB of RAM (memory-optimised instances go to roughly 24 TB). Past that there is nothing to buy.</li>
+  <li><strong>A ceiling.</strong> The largest general-purpose cloud instances top out at a few hundred vCPUs and a few TB of RAM (high-memory instances go to roughly 32 TB). Past that there is nothing to buy.</li>
   <li><strong>Non-linear cost.</strong> Within an instance family price is roughly linear, but the very largest boxes and specialised hardware carry a premium, and you pay for peak capacity 24 hours a day.</li>
   <li><strong>A single point of failure.</strong> One machine is one failure domain. A kernel panic, a host failure or a resize window is a full outage.</li>
 </ul>
@@ -87,7 +87,7 @@ window.SD_MODULES.push({
 <ul>
   <li><strong>X-axis: horizontal duplication.</strong> Run N identical copies behind a load balancer. Cheap and easy for stateless code; does nothing for data volume, since every copy still talks to the same database.</li>
   <li><strong>Y-axis: functional decomposition.</strong> Split by function or noun: a checkout service, a search service, a user service. Each can be scaled and deployed independently. This is the microservices axis (see the Architecture module).</li>
-  <li><strong>Z-axis: data partitioning.</strong> Each server handles a subset of the data, for example users A to M versus N to Z, or one tenant per cell. This is sharding (see the Databases module) and is the only axis that scales the data tier's write capacity.</li>
+  <li><strong>Z-axis: data partitioning.</strong> Each server handles a subset of the data, for example users A to M versus N to Z, or one tenant per cell. This is sharding (see the Databases module) and is the general way to scale write capacity for a single large dataset (Y-axis splits also spread writes, but only across different kinds of data).</li>
 </ul>
 <pre class="diagram">
               Y: split by function
@@ -106,8 +106,8 @@ window.SD_MODULES.push({
 <p><strong>Worked example:</strong> an e-commerce API runs on one 16 vCPU server handling about 2,000 requests per second at 70% CPU. Black Friday traffic is forecast at 10,000 RPS.</p>
 <ul>
   <li>Vertical: you would need roughly 5x the CPU, an 80+ vCPU box at about 70% utilisation, and it is still one failure domain during your highest-revenue day.</li>
-  <li>Horizontal: at about 125 RPS per vCPU (2,000 / 16), and targeting 60% utilisation for headroom, each 8 vCPU instance handles about 600 RPS. 10,000 / 600 ≈ 17 instances; run 20 to survive the loss of an availability zone. After moving sessions to Redis, the same fleet scales back to 4 instances in January.</li>
-  <li>The database will not scale this way. The 10,000 RPS of reads need caching (see the Caching module) and read replicas; that is a Z-axis or replication problem, not an X-axis one.</li>
+  <li>Horizontal: the current box does about 125 RPS per vCPU at 70% CPU (2,000 / 16), so roughly 107 RPS per vCPU at a 60% target that leaves headroom. Each 8 vCPU instance then handles about 850 RPS: 10,000 / 850 ≈ 12 instances. Spread over three availability zones and sized to survive losing one, that is 6 per zone, 18 in total. After moving sessions to Redis, the same fleet scales back to a handful of instances in January.</li>
+  <li>The database will not scale this way. The database load behind those 10,000 RPS needs caching (see the Caching module) and read replicas, which are X-axis cloning of the data tier and help reads only; if writes outgrow the primary, that becomes a Z-axis (sharding) problem.</li>
 </ul>
 </div>
 
@@ -123,7 +123,7 @@ window.SD_MODULES.push({
         "Horizontal scaling gives near-linear capacity and fault tolerance, but only if the service is stateless.",
         "Move session state to a shared store such as Redis, or to signed client tokens; use sticky sessions only as a stopgap.",
         "Shared-nothing nodes that coordinate only over the network are the basis of web-scale systems.",
-        "The scale cube: X clones instances, Y splits by function, Z partitions data; only Z scales data-tier writes.",
+        "The scale cube: X clones instances, Y splits by function, Z partitions data; Z (sharding) is the general way to scale writes for one large dataset.",
         "Scale the stateless tier out freely, and treat the data tier as the real bottleneck to design for."
       ],
       quiz: [
@@ -408,7 +408,7 @@ services:
     <tr><td>AWS API Gateway</td><td>Fully managed gateway, pay per request</td><td>Serverless (Lambda) APIs, low ops, usage plans and API keys</td></tr>
   </tbody>
 </table>
-<p>A rough cost note: managed gateways charge per request (on the order of a dollar or a few dollars per million requests). At 1 billion requests per month that is thousands of dollars, which is when teams often move to a self-hosted Envoy or Kong fleet costing a few instances.</p>
+<p>A rough cost note: managed gateways charge per request (on the order of a dollar or a few dollars per million requests). At 1 billion requests per month that is roughly $1,000 to $3,000 a month, which is when teams often move to a self-hosted Envoy or Kong fleet costing a few instances.</p>
 
 <div class="callout example">
 <p><strong>Worked example:</strong> a mobile home screen needs the user profile, 20 recommended products, the cart count and unread notifications. Calling four services directly from the phone over a 4G link with 100 ms RTT costs at least 100 ms each if done sequentially, or one round trip but four TLS connections if parallel. A mobile BFF makes one 100 ms call from the phone; inside the data center it fans out in parallel (each call about 5 to 20 ms), trims the product payload from 40 KB to 8 KB of what the screen actually shows, and returns. The perceived load time drops by several hundred milliseconds and the data plan is spared.</p>
@@ -459,7 +459,7 @@ services:
 <p>Light in fibre covers about 200 km per millisecond. A user in Sydney fetching an image from a server in Virginia (about 16,000 km away) pays roughly 160 ms of round trip in physics alone, and a fresh HTTPS connection needs several round trips before the first byte arrives. No amount of server optimisation fixes that. A <strong>content delivery network</strong> (CDN) fixes it by keeping copies of your content in hundreds of locations close to users, so most requests never travel to your origin at all. For media-heavy products the CDN is usually also the single biggest lever on bandwidth cost and origin load.</p>
 
 <h3>How a CDN works</h3>
-<p>A CDN operates <strong>points of presence</strong> (PoPs): clusters of caching servers in many cities, connected to local ISPs and internet exchanges. Large CDNs such as Cloudflare, Akamai, Fastly and CloudFront run hundreds of PoPs. You point your hostname (for example <code>static.example.com</code>) at the CDN with a CNAME; the CDN's DNS or anycast routing sends each user to a nearby, healthy PoP. The PoP checks its cache: on a <strong>hit</strong> it returns the object immediately; on a <strong>miss</strong> it fetches from your <strong>origin</strong> (a web server or an object store such as S3), stores the copy, and returns it.</p>
+<p>A CDN operates <strong>points of presence</strong> (PoPs): clusters of caching servers in many cities, connected to local ISPs and internet exchanges. Large CDNs such as Cloudflare, Akamai, Fastly and CloudFront run hundreds (Akamai, thousands) of PoPs. You point your hostname (for example <code>static.example.com</code>) at the CDN with a CNAME; the CDN's DNS or anycast routing sends each user to a nearby, healthy PoP. The PoP checks its cache: on a <strong>hit</strong> it returns the object immediately; on a <strong>miss</strong> it fetches from your <strong>origin</strong> (a web server or an object store such as S3), stores the copy, and returns it.</p>
 <pre class="diagram">
   user (Sydney)                user (Frankfurt)
        │ 10 ms                       │ 8 ms
@@ -516,13 +516,13 @@ Cache-Control: private, no-store
 </code></pre>
 <ul>
   <li><code>max-age</code> is the TTL for browsers and shared caches; <code>s-maxage</code> overrides it for shared caches (the CDN) only.</li>
-  <li><code>stale-while-revalidate=600</code>: after expiry, for up to 600 s the cache may serve the stale copy instantly while it refreshes in the background. Users never wait for the origin, and refreshes are naturally collapsed.</li>
-  <li><code>stale-if-error</code>: if the origin is down or returns 5xx, keep serving the stale copy. This turns a CDN into a free availability layer.</li>
+  <li><code>stale-while-revalidate=600</code>: after expiry, for up to 600 s the cache may serve the stale copy instantly while it refreshes in the background. Within that window users do not wait for the origin; after it, the next request waits for a normal fetch. Support and request collapsing vary by CDN, so check yours.</li>
+  <li><code>stale-if-error</code>: if the origin is down or returns 5xx, keep serving the stale copy (for up to the stated number of seconds). For content already cached at the edge, this turns the CDN into a cheap availability layer; uncached content still fails.</li>
   <li><code>private</code> means browser only; <code>no-store</code> means never cache anywhere.</li>
 </ul>
 
 <h3>Invalidation and versioned asset URLs</h3>
-<p>Purging is possible (by URL, by prefix, or by surrogate key / cache tag, where a response is tagged <code>product-123</code> and one API call purges every page containing that product), and modern CDNs propagate purges globally in seconds. But purges can be rate-limited, are hard to coordinate with browser caches you do not control, and are easy to forget.</p>
+<p>Purging is possible (by URL, by prefix, or by surrogate key / cache tag, where a response is tagged <code>product-123</code> and one API call purges every page containing that product), and modern CDNs propagate purges globally in seconds to a few minutes, depending on the provider. But purges can be rate-limited, are hard to coordinate with browser caches you do not control, and are easy to forget.</p>
 <p>The robust approach for static assets is <strong>versioned (fingerprinted) URLs</strong>: the build emits <code>app.3f9a1c.js</code> where the hash derives from the content, and HTML references that name. Each asset gets <code>max-age=31536000, immutable</code>. A deploy produces new file names, so there is nothing to invalidate; old and new versions coexist, which also makes rollbacks safe. Only the small HTML entry document needs a short TTL or revalidation.</p>
 
 <h3>Origin shield</h3>
@@ -797,7 +797,7 @@ spec:
 <h3>Routing users to regions: GeoDNS and anycast</h3>
 <ul>
   <li><strong>GeoDNS / latency-based DNS</strong> (Route 53, NS1, Cloudflare): the DNS server answers with a different IP depending on the resolver's location or measured latency, and stops returning a region whose health checks fail. Simple and works with any backend. Limits: it sees the resolver's location rather than the user's (EDNS Client Subnet helps), and failover waits on TTLs and on clients that cache DNS longer than told. A 60 s TTL typically means a few minutes until most traffic has moved.</li>
-  <li><strong>Anycast</strong>: every region announces the same IP prefix over BGP, and internet routing delivers packets to the topologically nearest one. Failover is a route withdrawal, effective in seconds, with no DNS caching involved. It is how CDNs and DNS providers work, and how AWS Global Accelerator and Google Cloud's global load balancer expose one IP worldwide. Running your own requires owning IP space and BGP expertise, so most teams buy it.</li>
+  <li><strong>Anycast</strong>: every region announces the same IP prefix over BGP, and BGP routing delivers packets to the nearest one in routing terms (usually, but not always, the geographically closest). Failover is a route withdrawal, typically effective within seconds to tens of seconds as BGP converges, with no DNS caching involved. It is how many CDNs and DNS providers work, and how AWS Global Accelerator and Google Cloud's global load balancer expose one IP worldwide. Running your own requires owning IP space and BGP expertise, so most teams buy it.</li>
 </ul>
 <pre class="diagram">
                  users worldwide
@@ -818,7 +818,7 @@ spec:
 <p class="caption">Active-active with home regions: each user's writes go to one region; others hold replicas.</p>
 
 <h3>Replicating data across regions</h3>
-<p>Cross-region RTT (about 70 to 250 ms) dominates every design choice (replication topologies are covered in the Databases module, consistency models in the Distributed Systems module):</p>
+<p>Cross-region RTT (roughly 10 to 30 ms between nearby regions on one continent, about 70 to 250 ms between continents) dominates every design choice (replication topologies are covered in the Databases module, consistency models in the Distributed Systems module):</p>
 <ul>
   <li><strong>Asynchronous replication</strong> keeps writes fast (commit locally, ship later) but replicas lag, typically under a second and much more during incidents. RPO equals that lag: on regional failover the last unshipped writes are lost or must be reconciled later.</li>
   <li><strong>Synchronous or quorum replication across regions</strong> (Spanner, CockroachDB, Aurora DSQL) gives zero RPO and strong consistency, but each write waits at least one cross-region round trip, often 50 to 150 ms.</li>
@@ -826,7 +826,7 @@ spec:
 <h4>Handling write conflicts in active-active</h4>
 <ol>
   <li><strong>Avoid them by partitioning ownership.</strong> Each user, tenant or entity has a <em>home region</em> that takes all its writes; other regions route writes there or hold read-only replicas. Most active-active systems use this because it keeps single-writer semantics per record.</li>
-  <li><strong>Last-writer-wins (LWW)</strong> by timestamp, as in DynamoDB global tables and Cassandra. Simple, but silently drops one of two concurrent updates, and clock skew decides who wins (see the Distributed Systems lesson on time and clocks).</li>
+  <li><strong>Last-writer-wins (LWW)</strong> by timestamp, as in Cassandra and DynamoDB global tables in their default multi-region eventual consistency mode (DynamoDB also offers a multi-region strong consistency mode). Simple, but silently drops one of two concurrent updates, and clock skew decides who wins (see the Distributed Systems lesson on time and clocks).</li>
   <li><strong>Merge semantics</strong>: CRDTs (counters, sets, collaborative text) or application-level merges, like a shopping cart that takes the union of items.</li>
   <li><strong>Global consensus</strong> for the few things that must never conflict (payments, inventory, unique usernames): route those writes to one region or use a globally consistent database, and accept the latency on that path only.</li>
 </ol>
@@ -837,7 +837,7 @@ spec:
 <h3>The cost and complexity bill</h3>
 <ul>
   <li><strong>Infrastructure:</strong> active-active across N regions needs enough capacity for any N-1 regions to carry the load. With two regions, each must handle 100%, so you run 2x. With three, each needs 50%, so 1.5x.</li>
-  <li><strong>Data transfer:</strong> inter-region traffic is billed, roughly $0.01 to $0.02 per GB on major clouds. Replication of chatty data adds up.</li>
+  <li><strong>Data transfer:</strong> inter-region traffic is billed, roughly $0.01 to $0.02 per GB between AWS regions and often more between continents on some clouds. Replication of chatty data adds up.</li>
   <li><strong>Engineering:</strong> every feature must answer "what happens if this record is written in two regions?" Testing, debugging and on-call all get harder.</li>
 </ul>
 

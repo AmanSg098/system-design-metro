@@ -17,7 +17,7 @@ window.SD_MODULES.push({
 <h3>Why go asynchronous: three concrete wins</h3>
 <ul>
 <li><strong>Decoupling.</strong> The producer only needs to know the queue name and message format, not who processes it, how many workers exist, or whether they are up right now. Teams can deploy, scale and fail independently.</li>
-<li><strong>Buffering spikes (load levelling).</strong> If uploads arrive at 2,000/s for ten minutes but workers can sustain 500/s, the queue absorbs the difference: about 1.2 million messages pile up and drain over the next ~40 minutes. Without the queue you would need 4x the worker capacity, idle most of the day, or you would drop requests.</li>
+<li><strong>Buffering spikes (load levelling).</strong> If uploads arrive at 2,000/s for ten minutes but workers can sustain 500/s, the queue absorbs the difference: a backlog of about 1,500/s × 600 s = 900,000 messages builds up, and if traffic then drops to near zero it drains in about 30 minutes (longer if normal traffic keeps arriving). Without the queue you would need 4x the worker capacity, idle most of the day, or you would drop requests.</li>
 <li><strong>Retries without user pain.</strong> A transient failure (a 503 from the moderation API) becomes "try again in 30 seconds" instead of an error shown to the user.</li>
 </ul>
 <p>The cost is that the user no longer gets the final result in the response. You return <code>202 Accepted</code> and the client polls, receives a push notification, or simply sees thumbnails appear later. Async also adds a component to operate, and makes debugging and consistency harder (covered later in this module).</p>
@@ -46,24 +46,24 @@ window.SD_MODULES.push({
 <li><strong>Ack after processing</strong> gives <strong>at-least-once</strong> delivery: a crash after the work but before the ack means the message is delivered again. Your handler must therefore be <strong>idempotent</strong> (see "Idempotency &amp; delivery semantics" in the Distributed systems module).</li>
 <li><strong>Ack before processing</strong> (auto-ack) gives <strong>at-most-once</strong>: a crash loses the message. Acceptable for metrics samples, not for payments.</li>
 </ul>
-<p>RabbitMQ tracks unacked messages per connection: if the consumer's connection drops, its unacked messages are requeued. A <em>prefetch</em> (QoS) limit such as <code>basic.qos(prefetch_count=20)</code> caps how many unacked messages a consumer may hold, which is also your first backpressure knob.</p>
+<p>RabbitMQ tracks unacked messages per channel: if the consumer's channel or connection closes, its unacked messages are requeued. A <em>prefetch</em> (QoS) limit such as <code>basic.qos(prefetch_count=20)</code> caps how many unacked messages a consumer may hold, which is also your first backpressure knob.</p>
 
 <h4>Visibility timeout (the SQS model)</h4>
 <p>SQS has no long-lived connection to watch, so it uses a lease. <code>ReceiveMessage</code> hides the message from other consumers for the <strong>visibility timeout</strong> (default 30 s, max 12 h). If the consumer calls <code>DeleteMessage</code> before it expires, the message is gone. If not (crash, or just slow) it becomes visible again and another worker receives it.</p>
 <pre class="diagram">
  t=0s   Worker A receives m1      m1 invisible (timeout 30s)
  t=12s  Worker A crashes          nobody deletes m1
- t=30s  timeout expires           m1 visible again, receiveCount=2
- t=31s  Worker B receives m1      processes, DeleteMessage → done
+ t=30s  timeout expires           m1 visible again
+ t=31s  Worker B receives m1      receiveCount=2; processes, deletes
 </pre>
 <p class="caption">A visibility timeout turns a consumer crash into a delayed redelivery.</p>
 <div class="callout warn">
-<p><strong>Pitfall:</strong> set the timeout shorter than your real processing time and a healthy-but-slow worker's message reappears and gets processed twice, in parallel. Rule of thumb: timeout of about 6x the p99 processing time, or extend it with <code>ChangeMessageVisibility</code> as a heartbeat for long jobs.</p>
+<p><strong>Pitfall:</strong> set the timeout shorter than your real processing time and a healthy-but-slow worker's message reappears and gets processed twice, in parallel. Set the timeout comfortably above your worst-case processing time (AWS's guidance for Lambda consumers is at least 6x the function timeout), or extend it with <code>ChangeMessageVisibility</code> as a heartbeat for long jobs.</p>
 </div>
 
 <h3>Redelivery, poison messages and dead-letter queues</h3>
 <p>Some messages will never succeed: malformed JSON, a reference to a deleted user, an image format that crashes the decoder. Such a <strong>poison message</strong> fails, is redelivered, fails again, forever, burning worker time and (in ordered queues) blocking everything behind it.</p>
-<p>The standard defence is a <strong>dead-letter queue (DLQ)</strong>: after N failed attempts, the broker moves the message aside. SQS does it with a <em>redrive policy</em> (<code>maxReceiveCount</code>, e.g. 5); RabbitMQ with a <code>x-dead-letter-exchange</code> argument plus a delivery limit on quorum queues. Then:</p>
+<p>The standard defence is a <strong>dead-letter queue (DLQ)</strong>: after N failed attempts, the broker moves the message aside. SQS does it with a <em>redrive policy</em> (<code>maxReceiveCount</code>, e.g. 5); RabbitMQ with a <code>x-dead-letter-exchange</code> argument plus a delivery limit on quorum queues (since RabbitMQ 4.0 the default limit is 20 redeliveries, after which the message is dead-lettered, or dropped if no dead-letter exchange is set). Then:</p>
 <ul>
 <li><strong>Alert</strong> on DLQ depth greater than zero. A silent DLQ is a data-loss bug with extra steps.</li>
 <li>Keep the error reason and stack trace with the message (headers or a side table).</li>
@@ -73,13 +73,13 @@ window.SD_MODULES.push({
 
 <h3>Ordering guarantees: FIFO vs best effort</h3>
 <p>Most queues are <strong>best-effort ordered</strong>: messages usually come out roughly in the order they went in, but with many workers, retries and redelivery, m2 can finish before m1. SQS Standard explicitly offers "best-effort ordering" and at-least-once delivery with occasional duplicates, in exchange for nearly unlimited throughput.</p>
-<p><strong>FIFO</strong> queues guarantee order, but only <em>within a group</em>. SQS FIFO uses a <code>MessageGroupId</code>: messages with the same group (say <code>user-42</code>) are delivered strictly in order, one in flight at a time; different groups proceed in parallel. SQS FIFO also deduplicates within a 5-minute window using a <code>MessageDeduplicationId</code>. Throughput is lower: about 300 API calls/s per queue, or 3,000 messages/s with batching (high-throughput mode raises this substantially).</p>
+<p><strong>FIFO</strong> queues guarantee order, but only <em>within a group</em>. SQS FIFO uses a <code>MessageGroupId</code>: messages with the same group (say <code>user-42</code>) are delivered strictly in order, and while any message of a group is in flight no other consumer receives messages from that group; different groups proceed in parallel. SQS FIFO also deduplicates within a 5-minute window using a <code>MessageDeduplicationId</code>. Throughput is lower: about 300 API calls/s per queue, or 3,000 messages/s with batching (high-throughput mode raises this substantially).</p>
 <p>Global ordering across all messages means one consumer at a time, which caps throughput at one worker's speed. Almost always the real requirement is "order per entity" (per account, per order, per chat), and that is the partitioning idea you will see again with Kafka.</p>
 
 <table>
 <thead><tr><th>Property</th><th>RabbitMQ (classic/quorum queues)</th><th>Amazon SQS Standard</th><th>Amazon SQS FIFO</th></tr></thead>
 <tbody>
-<tr><td>Delivery</td><td>At-least-once with manual acks</td><td>At-least-once, rare duplicates</td><td>Exactly-once processing within 5-min dedup window</td></tr>
+<tr><td>Delivery</td><td>At-least-once with manual acks</td><td>At-least-once, rare duplicates</td><td>No broker-introduced duplicates; sends deduplicated within 5 min (AWS calls this exactly-once processing), but a message not deleted before its visibility timeout is redelivered</td></tr>
 <tr><td>Ordering</td><td>FIFO per queue with one consumer; weaker with many</td><td>Best effort</td><td>Strict per message group</td></tr>
 <tr><td>Routing</td><td>Rich: direct, topic, fanout, headers exchanges</td><td>None (pair with SNS/EventBridge)</td><td>None</td></tr>
 <tr><td>Ops</td><td>You run it (or use a managed service)</td><td>Fully managed, scales automatically</td><td>Fully managed, throughput limits</td></tr>
@@ -152,7 +152,7 @@ while True:
       level: "Intermediate",
       summary: "How a partitioned, replicated, append-only log delivers huge throughput, per-key ordering, replay and exactly-once processing, and how to size and configure it.",
       body: `
-<p>Traditional queues delete a message once it is acknowledged. That is fine for jobs, but it means a new consumer cannot read yesterday's events, a buggy consumer cannot rewind and reprocess, and every message costs per-message bookkeeping in the broker. In 2011 LinkedIn built <strong>Kafka</strong> around a different idea: the broker is an <strong>append-only log</strong>, consumers just remember a position in it, and messages are kept for a retention period regardless of who has read them. That one change gives you replay, many independent readers and throughput in the millions of messages per second per cluster. Kafka, Amazon Kinesis, Azure Event Hubs, Redpanda and Apache Pulsar are all log-based brokers.</p>
+<p>Traditional queues delete a message once it is acknowledged. That is fine for jobs, but it means a new consumer cannot read yesterday's events, a buggy consumer cannot rewind and reprocess, and every message costs per-message bookkeeping in the broker. Around 2010 LinkedIn built <strong>Kafka</strong> (open-sourced in 2011) around a different idea: the broker is an <strong>append-only log</strong>, consumers just remember a position in it, and messages are kept for a retention period regardless of who has read them. That one change gives you replay, many independent readers and throughput in the millions of messages per second per cluster. Kafka, Amazon Kinesis, Azure Event Hubs, Redpanda and Apache Pulsar are all log-based brokers.</p>
 
 <h3>Topics, partitions and offsets</h3>
 <p>A <strong>topic</strong> (say <code>orders</code>) is split into <strong>partitions</strong>. Each partition is an ordered, immutable sequence of records; each record gets a monotonically increasing <strong>offset</strong> within its partition. Partitions are the unit of parallelism, ordering and replication.</p>
@@ -167,7 +167,7 @@ while True:
   consumer group "analytics": committed offset P0=1, P1=0, P2=3
 </pre>
 <p class="caption">Each consumer group tracks its own offsets, so groups read the same data independently.</p>
-<p>A consumer reads sequentially from an offset and periodically <strong>commits</strong> the offset it has processed (stored in the internal <code>__consumer_offsets</code> topic). Rewinding is just seeking to an older offset. Reading does not delete anything.</p>
+<p>A consumer reads sequentially from an offset and periodically <strong>commits</strong> its position, the offset of the next record it will read (stored in the internal <code>__consumer_offsets</code> topic). Rewinding is just seeking to an older offset. Reading does not delete anything.</p>
 
 <h4>Segments and retention</h4>
 <p>On disk each partition is a directory of <strong>segment</strong> files (1 GB by default, plus offset and time indexes). Only the newest, <em>active</em> segment is written to. Retention deletes whole old segments once they exceed <code>retention.ms</code> (default 7 days) or <code>retention.bytes</code>. Alternatively <code>cleanup.policy=compact</code> keeps only the latest record per key, which turns a topic into a durable changelog of current state (used for <code>__consumer_offsets</code> itself and for Kafka Streams state). Newer Kafka releases support tiered storage, which offloads old segments to object storage, making months of retention cheap.</p>
@@ -179,7 +179,7 @@ while True:
 <li>Different groups (billing, analytics, search-indexer) each get every message: that is pub/sub for free.</li>
 <li>When consumers join, leave or miss heartbeats (<code>session.timeout.ms</code>) or take too long between polls (<code>max.poll.interval.ms</code>, default 5 minutes), the group <strong>rebalances</strong>: partitions are reassigned.</li>
 </ul>
-<p>Older "eager" rebalancing stopped the whole group while partitions moved, which is why a rolling deploy of 50 consumers could cause minutes of zero progress. The <strong>cooperative-sticky</strong> assignor moves only the partitions that must move, <strong>static membership</strong> (<code>group.instance.id</code>) lets a restarting pod reclaim its partitions without a rebalance, and the newer consumer group protocol (KIP-848) moves assignment to the broker. After a rebalance a consumer resumes from the last committed offset, so anything processed but not committed is reprocessed: at-least-once again.</p>
+<p>Older "eager" rebalancing stopped the whole group while partitions moved, which is why a rolling deploy of 50 consumers could cause minutes of zero progress. The <strong>cooperative-sticky</strong> assignor moves only the partitions that must move, <strong>static membership</strong> (<code>group.instance.id</code>) lets a restarting pod reclaim its partitions without a rebalance, and the newer consumer rebalance protocol (KIP-848, generally available since Kafka 4.0 but opt-in via <code>group.protocol=consumer</code>; <code>classic</code> is still the default) moves assignment to the broker and rebalances incrementally with no group-wide barrier. After a rebalance a consumer resumes from the last committed offset, so anything processed but not committed is reprocessed: at-least-once again.</p>
 
 <h3>Ordering per partition, and choosing a key</h3>
 <p>Kafka guarantees order <strong>only within a partition</strong>. The default partitioner hashes the record key (murmur2) modulo partition count, so all records with the same key land in the same partition in order. Key choice is therefore a design decision:</p>
@@ -199,7 +199,7 @@ while True:
 <tbody>
 <tr><td><code>acks=0</code></td><td>Sent on the socket</td><td>Silent loss on any failure</td></tr>
 <tr><td><code>acks=1</code></td><td>Leader has written it</td><td>Loss if the leader dies before followers copy it</td></tr>
-<tr><td><code>acks=all</code></td><td>All current ISR members have it</td><td>Safe, if the ISR is big enough</td></tr>
+<tr><td><code>acks=all</code> (default since Kafka 3.0)</td><td>All current ISR members have it</td><td>Safe, if the ISR is big enough</td></tr>
 </tbody>
 </table>
 <p>The catch: if the ISR shrinks to just the leader, <code>acks=all</code> means "the leader has it". So pair it with <code>min.insync.replicas=2</code> on a replication factor 3 topic: writes are rejected (<code>NotEnoughReplicas</code>) unless at least two replicas have them. This tolerates one broker failure with no loss and no unavailability, which is the standard durable configuration.</p>
@@ -208,7 +208,7 @@ while True:
 <ul>
 <li><strong>Sequential IO.</strong> Appends and in-order reads are sequential, which disks and SSDs do at hundreds of MB/s, versus random IO at a fraction of that.</li>
 <li><strong>The page cache.</strong> Kafka leaves caching to the OS; consumers reading near the tail are served from memory.</li>
-<li><strong>Zero-copy.</strong> Records are stored in the same binary format the wire uses, so brokers send file data to sockets with <code>sendfile()</code>, skipping copies into user space.</li>
+<li><strong>Zero-copy.</strong> Records are stored in the same binary format the wire uses, so brokers send file data to sockets with <code>sendfile()</code>, skipping copies into user space. (With TLS enabled the broker must encrypt in user space, so this optimisation is lost.)</li>
 <li><strong>Batching and compression.</strong> Producers accumulate records per partition (<code>linger.ms</code>, <code>batch.size</code>) and compress whole batches (lz4, zstd). Waiting 5–10 ms for a batch can multiply throughput several times.</li>
 </ul>
 <p>A single partition commonly sustains roughly 10 MB/s or more of writes; a modest cluster handles millions of small messages per second. The trade-off is latency: end-to-end latency is typically a few to tens of milliseconds, not microseconds.</p>
@@ -216,7 +216,7 @@ while True:
 <h3>Exactly-once semantics</h3>
 <p>Two mechanisms, building on each other:</p>
 <ul>
-<li><strong>Idempotent producer</strong> (<code>enable.idempotence=true</code>, the default since Kafka 3.0): the broker assigns a producer ID and the producer numbers every batch per partition. A retried batch with a sequence number already written is dropped, so network retries no longer create duplicates.</li>
+<li><strong>Idempotent producer</strong> (<code>enable.idempotence=true</code>, the default in the Java client since Kafka 3.0; librdkafka-based clients such as confluent-kafka-python still default to false, so set it explicitly): the broker assigns a producer ID and the producer numbers every batch per partition. A retried batch with a sequence number already written is dropped, so network retries no longer create duplicates.</li>
 <li><strong>Transactions</strong> (<code>transactional.id</code>): a producer can atomically write to several partitions <em>and</em> commit consumer offsets in one transaction. Consumers with <code>isolation.level=read_committed</code> never see aborted records. This makes a <strong>consume → transform → produce</strong> loop exactly-once; Kafka Streams enables it with one setting.</li>
 </ul>
 <p>The boundary matters: this is exactly-once <em>within Kafka</em>. If your consumer charges a credit card or writes to Postgres, you are back to at-least-once delivery plus an idempotent side effect (see the inbox pattern in the outbox lesson).</p>
@@ -250,7 +250,7 @@ while True:
 <thead><tr><th>Aspect</th><th>Kafka</th><th>RabbitMQ</th><th>SQS</th><th>Pulsar</th></tr></thead>
 <tbody>
 <tr><td>Model</td><td>Partitioned log, consumer offsets</td><td>Smart broker, queues and exchanges</td><td>Managed queue with leases</td><td>Log on BookKeeper, brokers stateless</td></tr>
-<tr><td>Replay</td><td>Yes, within retention</td><td>No (streams plugin aside)</td><td>No</td><td>Yes, plus tiered storage</td></tr>
+<tr><td>Replay</td><td>Yes, within retention</td><td>No for classic and quorum queues; yes with RabbitMQ Streams (3.9+)</td><td>No</td><td>Yes, plus tiered storage</td></tr>
 <tr><td>Ordering</td><td>Per partition</td><td>Per queue</td><td>FIFO per group or none</td><td>Per partition / key</td></tr>
 <tr><td>Throughput</td><td>Very high</td><td>Moderate (tens of thousands/s per queue)</td><td>High, managed</td><td>Very high</td></tr>
 <tr><td>Best for</td><td>Event streams, CDC, analytics, many readers</td><td>Task queues, complex routing, per-message acks</td><td>Simple AWS job queues, zero ops</td><td>Multi-tenant, geo-replication, queue + stream</td></tr>
@@ -270,7 +270,7 @@ while True:
 </div>
 
 <div class="callout tip">
-<p><strong>Interview tip:</strong> when you choose Kafka, immediately state the partition key and why ("keyed by rideId so each ride's events are ordered"), the replication settings (RF 3, acks=all, min ISR 2), and that consumers are at-least-once and idempotent. Choosing Kafka for a simple job queue with per-message retries is often a smell; SQS or RabbitMQ fits better.</p>
+<p><strong>Interview tip:</strong> when you choose Kafka, immediately state the partition key and why ("keyed by rideId so each ride's events are ordered"), the replication settings (RF 3, acks=all, min ISR 2), and that consumers are at-least-once and idempotent. Choosing classic Kafka consumer groups for a simple job queue with per-message retries is often a smell; SQS or RabbitMQ fits better. (Kafka 4.2 made <strong>share groups</strong>, KIP-932 "Queues for Kafka", production-ready: consumers share partitions and acknowledge or release individual records, but per-partition ordering is not preserved.)</p>
 </div>
 `,
       takeaways: [
@@ -323,7 +323,7 @@ while True:
 <h3>Priority queues</h3>
 <p>Password-reset emails should not wait behind a 2-million-message marketing blast. Options:</p>
 <ul>
-<li><strong>Broker priorities:</strong> RabbitMQ supports <code>x-max-priority</code> on a queue (keep levels small, e.g. 0–5). SQS and Kafka have no per-message priority.</li>
+<li><strong>Broker priorities:</strong> RabbitMQ classic queues support <code>x-max-priority</code> (keep levels small, e.g. 0–5); quorum queues, since RabbitMQ 4.0, support just two levels, normal and high. SQS and Kafka have no per-message priority.</li>
 <li><strong>Separate queues per priority</strong> (portable and the most common): <code>email-critical</code>, <code>email-bulk</code>, with dedicated workers or weighted polling (check critical first, or poll 4:1).</li>
 </ul>
 <p>Watch for <strong>starvation</strong>: strict priority means bulk mail never goes out during a busy day. Weighted or reserved capacity avoids it.</p>
@@ -344,7 +344,7 @@ while True:
 </ul>
 
 <h3>Consumer lag: the one metric to watch</h3>
-<p>For Kafka, <strong>lag</strong> per partition = log-end offset minus the group's committed offset. Sum it per group. But a raw number is ambiguous: 100,000 messages of lag is 1 second at 100k msg/s and 30 minutes at 50 msg/s. Better signals:</p>
+<p>For Kafka, <strong>lag</strong> per partition = log-end offset minus the group's committed offset. Sum it per group. But a raw number is ambiguous: 100,000 messages of lag is 1 second at 100k msg/s and about 33 minutes at 50 msg/s. Better signals:</p>
 <ul>
 <li><strong>Time lag:</strong> age of the oldest unprocessed message (SQS exposes <code>ApproximateAgeOfOldestMessage</code>).</li>
 <li><strong>Lag trend:</strong> alert when lag grows steadily for 10+ minutes, not on a single spike.</li>
@@ -355,7 +355,7 @@ while True:
 </div>
 
 <h3>Retry topics with exponential backoff</h3>
-<p>In SQS, a failed message simply reappears after its visibility timeout. In Kafka, a consumer cannot "skip and come back" within a partition: either it blocks the partition retrying (everything behind waits) or it moves on and the message is lost. The common solution, popularised by Uber's engineering blog, is a chain of <strong>retry topics</strong> with increasing delays, ending in a dead-letter topic.</p>
+<p>In SQS, a failed message simply reappears after its visibility timeout. In Kafka, a consumer in a regular consumer group cannot "skip and come back" within a partition (share groups, production-ready since Kafka 4.2, add per-record redelivery but give up ordering): either it blocks the partition retrying (everything behind waits) or it moves on and the message is lost. The common solution, popularised by Uber's engineering blog, is a chain of <strong>retry topics</strong> with increasing delays, ending in a dead-letter topic.</p>
 <pre class="diagram">
  orders ─▶ main consumer ── fail ──▶ orders.retry.1m ─▶ retry consumer
                                           (waits until ts + 1m)
@@ -489,7 +489,7 @@ while True:
 <h3>Event schemas and a schema registry</h3>
 <p>Once ten teams consume <code>OrderPlaced</code>, its schema is a public API, and a producer renaming <code>total</code> to <code>amount</code> breaks ten consumers at 3 a.m. Treat schemas as contracts:</p>
 <ul>
-<li><strong>Use a schema language:</strong> Avro, Protobuf or JSON Schema. Avro and Protobuf are compact binary formats (often 3–10x smaller than equivalent JSON) with well-defined evolution rules.</li>
+<li><strong>Use a schema language:</strong> Avro, Protobuf or JSON Schema. Avro and Protobuf are compact binary formats with well-defined evolution rules (in DDIA's example record, 32 bytes in Avro and 33 in Protobuf versus 81 bytes of compact JSON).</li>
 <li><strong>Use a schema registry</strong> (Confluent Schema Registry, AWS Glue Schema Registry, Apicurio). Producers register the schema and embed only a small schema ID in each message (Confluent's wire format is one magic byte plus a 4-byte ID); consumers fetch and cache the schema by ID.</li>
 <li><strong>Enforce compatibility at registration time</strong>, so an incompatible change fails in CI rather than in production.</li>
 </ul>
@@ -518,7 +518,7 @@ while True:
 </code></pre>
 
 <h3>Versioning events</h3>
-<p>Every event should carry an <strong>envelope</strong> of metadata, independent of its payload: a unique <code>eventId</code> (for dedup), <code>type</code> and <code>version</code>, <code>occurredAt</code>, <code>source</code>, plus <code>correlationId</code> (the whole business flow) and <code>causationId</code> (the event that caused this one). The CNCF <em>CloudEvents</em> spec standardises these fields. For evolution:</p>
+<p>Every event should carry an <strong>envelope</strong> of metadata, independent of its payload: a unique <code>eventId</code> (for dedup), <code>type</code> and <code>version</code>, <code>occurredAt</code>, <code>source</code>, plus <code>correlationId</code> (the whole business flow) and <code>causationId</code> (the event that caused this one). The CNCF <em>CloudEvents</em> spec standardises the core ones (<code>id</code>, <code>source</code>, <code>type</code>, <code>time</code>, plus <code>dataschema</code> for versioning); correlation and causation IDs go in extension attributes. For evolution:</p>
 <ul>
 <li><strong>Additive change:</strong> same event type, new optional field. Old consumers ignore it.</li>
 <li><strong>Breaking change:</strong> a new type or version (<code>OrderPlaced.v2</code>, or a new topic). Dual-publish v1 and v2 during the migration, track which consumers still read v1, then retire it.</li>
@@ -565,7 +565,7 @@ while True:
       level: "Advanced",
       summary: "Storing state as an append-only sequence of events, rebuilding it with snapshots and projections, separating read and write models with CQRS, and knowing when the complexity pays off.",
       body: `
-<p>A normal database stores <em>current state</em>: the <code>accounts</code> row says the balance is 120. How did it get there? Which deposit was reversed last Tuesday? What was the balance at month end? With update-in-place, that history is gone unless you built audit tables on the side. <strong>Event sourcing</strong> flips the model: the source of truth is the <strong>sequence of events</strong> that happened (<code>AccountOpened</code>, <code>MoneyDeposited</code>, <code>MoneyWithdrawn</code>), and current state is derived by replaying them. Accountants have worked this way for centuries: a ledger is never edited, only appended to, and the balance is a sum. <strong>CQRS</strong> (Command Query Responsibility Segregation) is the companion idea of using separate models for writes and reads; it is almost always used with event sourcing, though each works without the other.</p>
+<p>A normal database stores <em>current state</em>: the <code>accounts</code> row says the balance is 120. How did it get there? Which deposit was reversed last Tuesday? What was the balance at month end? With update-in-place, that history is gone unless you built audit tables on the side. <strong>Event sourcing</strong> flips the model: the source of truth is the <strong>sequence of events</strong> that happened (<code>AccountOpened</code>, <code>MoneyDeposited</code>, <code>MoneyWithdrawn</code>), and current state is derived by replaying them. Accountants have worked this way for centuries: a ledger is never edited, only appended to, and the balance is a sum. <strong>CQRS</strong> (Command Query Responsibility Segregation) is the companion idea of using separate models for writes and reads; event sourcing is almost always paired with CQRS, while CQRS is also common on its own.</p>
 
 <h3>The event store</h3>
 <p>Events are grouped into <strong>streams</strong>, one per aggregate (one bank account, one order). The store supports two essential operations: append events to a stream, and read a stream in order. Appends use <strong>optimistic concurrency</strong>: the writer states the version it based its decision on, and the append fails if someone else appended first.</p>
@@ -611,7 +611,7 @@ def handle_withdraw(store, account_id, amount):
     acct = Account()
     snap = store.load_snapshot(account_id)          # optional shortcut
     if snap:
-        acct.balance, acct.version = snap.balance, snap.version
+        acct.balance, acct.version, acct.closed = snap.balance, snap.version, snap.closed
     for e in store.read_stream(account_id, after=acct.version):
         acct.apply(e)
     new_events = acct.withdraw(amount)
@@ -648,7 +648,7 @@ def handle_withdraw(store, account_id, amount):
 <p class="caption">Commands go through the aggregate into the event store; projectors build read models that serve queries.</p>
 <ul>
 <li><strong>Projections are disposable.</strong> Need a new report? Write a new projector and replay the history from event 1. Found a bug in one? Drop the table and rebuild.</li>
-<li><strong>Projectors track a checkpoint</strong> (the last <code>global_pos</code> processed) and must be idempotent, because they will reprocess after crashes.</li>
+<li><strong>Projectors track a checkpoint</strong> (the last <code>global_pos</code> processed) and must be idempotent, because they will reprocess after crashes. Caveat for the Postgres table above: a sequence value is assigned at insert, not commit, so a slow transaction can commit position 1001 after 1002 is visible, and a projector that has already checkpointed past 1002 skips it. Purpose-built stores avoid this; on Postgres, read only up to a safe high-water mark (or serialize appends).</li>
 <li><strong>Read models are eventually consistent.</strong> Lag is typically milliseconds to seconds; the UI must cope (return the new version from the command and let the client wait or poll until the read model reaches it).</li>
 <li><strong>Rebuild time matters:</strong> replaying 500 million events at 20,000 events/s takes about 7 hours. Plan for it with parallel replay per stream partition and blue-green read models.</li>
 </ul>
@@ -799,7 +799,7 @@ UPDATE outbox SET published_at = now() WHERE id = ANY(:published_ids);
 </tbody>
 </table>
 <div class="callout warn">
-<p><strong>Pitfall:</strong> a PostgreSQL logical replication slot retains WAL until its consumer confirms it. If Debezium is down for a day on a busy database, retained WAL can fill the disk and take the primary down. Monitor slot lag (<code>pg_replication_slots</code>) and cap retention with <code>max_slot_wal_keep_size</code>. Also plan for failover: older Postgres versions do not carry slots to a promoted replica.</p>
+<p><strong>Pitfall:</strong> a PostgreSQL logical replication slot retains WAL until its consumer confirms it. If Debezium is down for a day on a busy database, retained WAL can fill the disk and take the primary down. Monitor slot lag (<code>pg_replication_slots</code>) and cap retention with <code>max_slot_wal_keep_size</code>. Also plan for failover: before PostgreSQL 17, logical slots were not synchronized to standbys, so a promoted replica has no slot; PostgreSQL 17 added failover slots.</p>
 </div>
 
 <h3>Listen to yourself</h3>
@@ -925,7 +925,7 @@ UPDATE outbox SET published_at = now() WHERE id = ANY(:published_ids);
 <ul>
 <li><strong>Semantic lock:</strong> a status flag at the application level. The order is <code>PENDING</code> until the saga completes; a <code>cancel</code> request seeing <code>PENDING</code> either fails fast ("try again shortly") or is queued until the saga finishes. The flag is released by the final step or the compensation.</li>
 <li><strong>Commutative updates:</strong> design operations so order does not matter (debit and credit are commutative; "set balance to X" is not).</li>
-<li><strong>Pessimistic ordering:</strong> reorder steps to reduce exposure, e.g. do the step with the riskiest dirty read last.</li>
+<li><strong>Pessimistic view:</strong> reorder steps to reduce business risk from dirty reads, e.g. move an update that others could act on prematurely into a retriable step after the pivot.</li>
 <li><strong>Reread value:</strong> before overwriting, verify the record has not changed since the saga read it (optimistic check), and abort and restart otherwise.</li>
 </ul>
 
@@ -988,7 +988,7 @@ class OrderSaga:
 </table>
 
 <div class="callout example">
-<p><strong>Worked example:</strong> suppose a retailer runs about 200,000 order sagas a day, and about 4% fail at stock reservation and 2% at payment. Stock failures cost one local write and a rejection; payment failures add a reservation release. That is about 12,000 failed sagas and roughly 16,000 compensating steps a day (a rejection for every failure plus a stock release for each payment failure), all automatic. With a 15-minute reservation hold, at peak (say 10 orders/s) about 10 × 900 = 9,000 units can be in a <code>PENDING</code> semantic-lock state at once, which the inventory team must count as "reserved, not sold" in available-stock calculations. Payment authorization timeouts (unknown outcome) are retried with the same idempotency key rather than compensated, which avoids voiding authorizations that actually succeeded.</p>
+<p><strong>Worked example:</strong> suppose a retailer runs about 200,000 order sagas a day, and about 4% fail at stock reservation and 2% at payment. Stock failures cost one local write and a rejection; payment failures add a reservation release. That is about 12,000 failed sagas and roughly 16,000 compensating steps a day (a rejection for every failure plus a stock release for each payment failure), all automatic. With a 15-minute reservation hold, at peak (say 10 orders/s) up to 10 × 900 = 9,000 orders' reservations could be in a <code>PENDING</code> semantic-lock state at once in the worst case where every saga runs to the full hold (most finish in seconds, so typically far fewer), which the inventory team must count as "reserved, not sold" in available-stock calculations. Payment authorization timeouts (unknown outcome) are retried with the same idempotency key rather than compensated, which avoids voiding authorizations that actually succeeded.</p>
 </div>
 
 <div class="callout tip">

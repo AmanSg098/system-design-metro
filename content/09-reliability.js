@@ -16,7 +16,7 @@ window.SD_MODULES.push({
 
 <h3>Availability is the fraction of time (or requests) a system does its job</h3>
 <p>The classic definition is time-based: <code>availability = uptime / (uptime + downtime)</code>. A related form uses mean time between failures and mean time to repair: <code>A = MTBF / (MTBF + MTTR)</code>. That second form is worth remembering because it shows the two levers you have: fail less often (raise MTBF) or recover faster (cut MTTR). In practice, cutting MTTR is usually cheaper. A service that fails once a week but recovers in 20 seconds by automatic failover is more available than one that fails once a quarter but needs four hours of manual restore.</p>
-<p>Availability is quoted in "nines". Each extra nine cuts allowed downtime by ten times, and usually costs far more than ten times as much engineering effort.</p>
+<p>Availability is quoted in "nines". Each extra nine cuts allowed downtime by ten times, and each one is typically much more expensive to achieve than the last (more redundancy, more automation, slower and more careful change).</p>
 
 <table>
 <thead><tr><th>Availability</th><th>Downtime per year</th><th>Per month (30.4 days)</th><th>Per week</th></tr></thead>
@@ -83,18 +83,20 @@ window.SD_MODULES.push({
 </ul>
 <p>This aligns incentives. Product teams want to protect the budget so they can keep shipping, and reliability work gets prioritised by data rather than by whoever argues loudest. It also tells you when you are <em>too</em> reliable: if you finish every quarter with 95% of the budget left, you could move faster or lower costs.</p>
 
-<pre><code data-lang="yaml"># An SLO definition in the style of open SLO tooling (e.g. Sloth / OpenSLO)
+<pre><code data-lang="yaml"># A Sloth SLO spec: Sloth generates the Prometheus recording rules and
+# multi-window burn-rate alerts (SLO period is a Sloth setting, 30 days by default)
+version: "prometheus/v1"
 service: checkout
 slos:
   - name: requests-availability
-    objective: 99.9          # percent, over the window below
-    window: 28d
+    objective: 99.9          # percent
     sli:
       events:
         # good = everything that is not a server error
         error_query: sum(rate(http_requests_total{job="checkout",code=~"5.."}[{{.window}}]))
         total_query: sum(rate(http_requests_total{job="checkout"}[{{.window}}]))
     alerting:
+      name: CheckoutHighErrorRate
       page_alert:   {labels: {severity: page}}
       ticket_alert: {labels: {severity: ticket}}
 </code></pre>
@@ -482,7 +484,8 @@ LAT = Histogram("checkout_latency_seconds", "Checkout latency",
                 buckets=[0.05, 0.1, 0.25, 0.5, 1, 2.5, 5])
 
 def place_order(order):
-    # Creates a child span of whatever span arrived in the traceparent header
+    # Child of the current span, e.g. the server span that HTTP instrumentation
+    # created from the incoming traceparent header
     with tracer.start_as_current_span("place_order") as span, LAT.time():
         span.set_attribute("order.item_count", len(order.items))
         try:
@@ -666,7 +669,8 @@ metrics:
 </ol>
 <p>Six steps across several deploys instead of one <code>ALTER TABLE ... RENAME</code>, but at no point does any running version break.</p>
 </div>
-<pre><code data-lang="sql">-- Step 1 (expand): metadata-only in PostgreSQL 11+ for a nullable column, instant
+<pre><code data-lang="sql">-- Step 1 (expand): a nullable column with no default is metadata-only in PostgreSQL
+-- (instant), but it still needs a brief exclusive lock, so set a lock_timeout
 ALTER TABLE users ADD COLUMN full_name text;
 
 -- Step 3 (backfill): run repeatedly from a job until it updates 0 rows
@@ -680,7 +684,7 @@ WHERE id IN (
 -- Step 6 (contract): only after every deployed version stops touching "name"
 ALTER TABLE users DROP COLUMN name;
 </code></pre>
-<p>Other dangerous operations need the same care: adding a <code>NOT NULL</code> constraint (add it as <code>NOT VALID</code> then validate separately), creating indexes (use <code>CREATE INDEX CONCURRENTLY</code>), and any statement that takes a long exclusive lock on a hot table. Online schema-change tools such as gh-ost and pt-online-schema-change do this for MySQL by copying to a shadow table.</p>
+<p>Other dangerous operations need the same care: adding a <code>NOT NULL</code> constraint (in PostgreSQL, add a <code>CHECK (col IS NOT NULL) NOT VALID</code> constraint, validate it separately, then <code>SET NOT NULL</code>, which can skip the table scan; PostgreSQL 18 also accepts <code>NOT NULL ... NOT VALID</code> directly), creating indexes (use <code>CREATE INDEX CONCURRENTLY</code>), and any statement that takes a long exclusive lock on a hot table. Online schema-change tools such as gh-ost and pt-online-schema-change do this for MySQL by copying to a shadow table.</p>
 
 <h3>Backward and forward compatibility for APIs and messages</h3>
 <ul>

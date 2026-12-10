@@ -1,3 +1,2 @@
-tools
-README.md
+tools/serve.mjs
 .DS_Store

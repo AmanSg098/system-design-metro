@@ -69,7 +69,7 @@ def reducer(sorted_pairs):
 # turning a million (the, 1) pairs into one (the, 1000000) before the shuffle.
 </code></pre>
 <p>Three ideas made it work at scale. <strong>Move computation to the data</strong>: input lives in a distributed file system (HDFS) in 128 MB blocks replicated three times, and the scheduler runs each map task on a machine that already holds its block. <strong>Determinism enables fault tolerance</strong>: if a machine dies, its tasks simply run again elsewhere; because map and reduce are side-effect free, re-execution gives the same answer. <strong>Stragglers</strong> are handled by speculatively launching a backup copy of the slowest tasks and taking whichever finishes first.</p>
-<div class="callout example"><p><strong>Worked example:</strong> 1 TB of logs in 128 MB blocks is about 8,000 map tasks. On 100 machines with 16 task slots each (1,600 slots) that is 5 "waves" of maps. If each task reads its 128 MB at roughly 100 MB/s and does light parsing, a wave takes a few seconds of I/O plus JVM start-up, so the map phase finishes in minutes. The weak point is everything between stages: classic MapReduce writes all intermediate output to local disk and every chained job writes to HDFS, so a 10-step pipeline pays for 10 full disk round trips.</p></div>
+<div class="callout example"><p><strong>Worked example:</strong> 1 TB of logs in 128 MB blocks is about 8,000 map tasks. On 100 machines with 16 task slots each (1,600 slots) that is just over 5 "waves" of maps. If each task reads its 128 MB at roughly 100 MB/s and does light parsing, a wave takes a few seconds of I/O plus JVM start-up, so the map phase finishes in minutes. The weak point is everything between stages: classic MapReduce writes all intermediate output to local disk and every chained job writes to HDFS, so a 10-step pipeline pays for 10 full disk round trips.</p></div>
 
 <h3>Spark: lazy DAGs kept in memory</h3>
 <p>Apache Spark generalises MapReduce to arbitrary graphs of operators and keeps intermediate data in memory where possible. Its original abstraction is the <strong>RDD</strong> (Resilient Distributed Dataset): an immutable, partitioned collection that remembers its <strong>lineage</strong>, the chain of transformations that produced it. If a partition is lost, Spark recomputes just that partition from lineage instead of replicating everything.</p>
@@ -119,7 +119,7 @@ counts.write.parquet("s3://reports/wordcount/2026-12-09/")
 <p>The watermark is a heuristic, so some events still arrive after it: <strong>late data</strong>. Options are to drop them, to keep the window state for an <em>allowed lateness</em> period and emit an updated result, or to route them to a side output for a batch correction. A tight watermark lowers latency but increases late data; a loose one is more complete but slower. That latency versus completeness dial is the central design choice of streaming.</p>
 
 <h4>State and checkpoints give exactly-once results</h4>
-<p>Windows, joins and deduplication require <strong>state</strong>: counts per key, buffered events. Flink keeps it locally (in memory or embedded RocksDB, partitioned by key alongside the data) so access is fast. To survive crashes, Flink periodically injects <strong>checkpoint barriers</strong> into the sources; when a barrier passes an operator, the operator snapshots its state to durable storage such as S3. A completed checkpoint is a consistent cut: all state as of particular Kafka offsets. On failure, every operator restores the last checkpoint and the sources rewind to the stored offsets, so each event affects state <strong>exactly once</strong>. Effects on the outside world are only exactly-once if the sink is transactional or idempotent (see the idempotency and delivery semantics lesson in Distributed systems).</p>
+<p>Windows, joins and deduplication require <strong>state</strong>: counts per key, buffered events. Flink keeps it locally (in memory or embedded RocksDB, partitioned by key alongside the data) so access is fast. To survive crashes, Flink periodically injects <strong>checkpoint barriers</strong> into the sources; when an operator has received the barrier on all its inputs, it snapshots its state to durable storage such as S3 and forwards the barrier. A completed checkpoint is a consistent cut: all state as of particular Kafka offsets. On failure, every operator restores the last checkpoint and the sources rewind to the stored offsets, so each event affects state <strong>exactly once</strong>. Effects on the outside world are only exactly-once if the sink is transactional or idempotent (see the idempotency and delivery semantics lesson in Distributed systems).</p>
 
 <h3>Lambda versus Kappa architecture</h3>
 <pre class="diagram">
@@ -240,7 +240,7 @@ counts.write.parquet("s3://reports/wordcount/2026-12-09/")
 <li>Compression of about 5x on these columns: roughly 14 GB.</li>
 <li>Partition pruning or zone maps keep one month out of 36: roughly 400 MB.</li>
 </ul>
-<p>From 2.4 TB to about 0.4 GB is a 6,000x reduction in bytes read; spread across a cluster this returns in seconds. On BigQuery, which bills on-demand queries by bytes scanned, the same reduction is also a cost reduction.</p></div>
+<p>From 2.4 TB to about 0.4 GB is a 6,000x reduction in bytes read; spread across a cluster this returns in seconds. On BigQuery, which bills on-demand queries by the logical (uncompressed) bytes of the columns and partitions scanned, column and partition pruning cut the bill too (here from 2.4 TB to about 2 GB), though compression does not.</p></div>
 
 <h3>Model for questions: star and snowflake schemas</h3>
 <p>Warehouses are usually modelled dimensionally (Ralph Kimball's approach). A <strong>fact table</strong> records events or measurements at a chosen <strong>grain</strong> ("one row per order line") with numeric measures and foreign keys. <strong>Dimension tables</strong> describe the who, what, where and when with descriptive attributes used to filter and group.</p>
@@ -299,8 +299,8 @@ ORDER BY revenue DESC;
 <h3>Orchestration and data quality keep pipelines trustworthy</h3>
 <p>Pipelines are DAGs of dependent tasks: load raw orders, then build the silver table, then refresh the revenue mart. An orchestrator such as <strong>Apache Airflow</strong> (or Dagster, Prefect) schedules them, retries failures, tracks history and supports <strong>backfills</strong>: re-running a date range after a bug fix. This only works if every task is <strong>idempotent</strong>, typically by overwriting one date partition rather than appending.</p>
 <pre><code data-lang="python">from datetime import datetime
-from airflow import DAG
-from airflow.operators.bash import BashOperator
+from airflow.sdk import DAG                                  # Airflow 3
+from airflow.providers.standard.operators.bash import BashOperator
 
 with DAG("daily_revenue", start_date=datetime(2026, 1, 1),
          schedule="0 2 * * *", catchup=True,
@@ -648,7 +648,7 @@ def reservoir_sample(stream, k):
 <h3>Choosing the right sketch</h3>
 <table><thead><tr><th>Structure</th><th>Question</th><th>Error</th><th>Typical memory</th></tr></thead><tbody>
 <tr><td>Bloom filter</td><td>Have I seen x?</td><td>False positives only</td><td>About 10 bits per item at 1%</td></tr>
-<tr><td>Counting Bloom / cuckoo</td><td>Seen x, with deletes</td><td>False positives only</td><td>About 2 to 4 times a Bloom filter</td></tr>
+<tr><td>Counting Bloom / cuckoo</td><td>Seen x, with deletes</td><td>False positives only</td><td>Counting: about 4 times a Bloom filter; cuckoo: similar or less at low false positive rates</td></tr>
 <tr><td>HyperLogLog</td><td>How many distinct?</td><td>About 0.81% standard error</td><td>12 KB, any cardinality</td></tr>
 <tr><td>Count-Min Sketch</td><td>How often x? Top k?</td><td>Overestimates by at most εN</td><td>Tens of KB</td></tr>
 <tr><td>Reservoir sample</td><td>Uniform sample of k</td><td>Sampling variance</td><td>k items</td></tr>
@@ -692,7 +692,7 @@ def reservoir_sample(stream, k):
         },
         {
           q: "With reservoir sampling of k = 100 items, what is the chance that the 10,000th item of a 10,000-item stream ends up in the final sample?",
-          options: ["1/10,000", "1/100", "100/10,000", "It depends on the earlier items"],
+          options: ["1/10,000", "1/1,000", "100/10,000", "It depends on the earlier items"],
           answer: 2,
           explain: "When it arrives, it is chosen with probability k/i = 100/10,000, and no later item can evict it. Every item has the same k/n probability, which is the point of the algorithm."
         }
@@ -714,7 +714,7 @@ def reservoir_sample(stream, k):
 <p>"Restaurants within 2 km", "drivers near the pickup point", "friends nearby", "stores that deliver to this address": proximity search is at the heart of maps, food delivery, ride hailing, dating and local search. The data is two-dimensional (latitude and longitude on a sphere), but almost every fast index we have, B-trees, hash tables, sorted sets, is one-dimensional. The whole field of geospatial indexing is about mapping 2D locations to keys that one-dimensional indexes can serve, while keeping nearby points close together.</p>
 
 <h3>Why a plain latitude and longitude index is slow</h3>
-<p>The naive query is a bounding box. One degree of latitude is about 111 km everywhere; one degree of longitude is about 111 km × cos(latitude), so about 108 km in Bengaluru (12.97° N) and 85 km in San Francisco. A 2 km radius around a point in Bengaluru is roughly ±0.018° in each direction:</p>
+<p>The naive query is a bounding box. One degree of latitude is about 111 km everywhere; one degree of longitude is about 111 km × cos(latitude), so about 108 km in Bengaluru (12.97° N) and 88 km in San Francisco (37.8° N). A 2 km radius around a point in Bengaluru is roughly ±0.018° in each direction:</p>
 <pre><code data-lang="sql">SELECT id, name, lat, lng FROM restaurants
 WHERE lat BETWEEN 12.9536 AND 12.9896
   AND lng BETWEEN 77.5761 AND 77.6131;
@@ -922,7 +922,7 @@ $ git cat-file -p HEAD^{tree}                  # tree: mode, type, hash, name pe
 
 <h4>Comparing replicas: anti-entropy repair</h4>
 <p>Dynamo-style stores (Cassandra, Riak, the original Amazon Dynamo) use Merkle trees to repair replicas in the background. Each replica builds a tree over the same key ranges; they exchange root hashes. Equal roots mean the ranges are identical and the comparison ends after one message. Otherwise they compare the two children, recurse only into subtrees whose hashes differ, and finally stream just the leaf ranges that disagree.</p>
-<div class="callout example"><p><strong>Worked example:</strong> two replicas each hold 1 billion keys. Cassandra builds repair trees of depth 15 by default, so 32,768 leaves of about 30,500 keys each. If 10 keys differ, the replicas walk at most 10 root-to-leaf paths of 15 levels: a few hundred hashes, on the order of 10 KB of comparison traffic. Then they stream only the 10 differing leaf ranges, about 305,000 keys, instead of shipping or comparing a billion keys. The expensive part is <em>building</em> the trees, which means reading and hashing all the data; that is why repair is scheduled and incremental repair tracks already-repaired data.</p></div>
+<div class="callout example"><p><strong>Worked example:</strong> two replicas each hold 1 billion keys. Cassandra long capped repair trees at depth 15 (newer versions allow somewhat deeper trees within a memory budget); at depth 15 there are 32,768 leaves of about 30,500 keys each. If 10 keys differ, the replicas walk at most 10 root-to-leaf paths of 15 levels: a few hundred hashes, on the order of 10 KB of comparison traffic. Then they stream only the 10 differing leaf ranges, about 305,000 keys, instead of shipping or comparing a billion keys. The expensive part is <em>building</em> the trees, which means reading and hashing all the data; that is why repair is scheduled and incremental repair tracks already-repaired data.</p></div>
 
 <h4>Membership proofs in O(log n)</h4>
 <p>If a client trusts only the root hash, a server can prove that a block belongs to the dataset by sending the block plus the <strong>sibling hashes</strong> along its path. To prove B3 above, send H4 and H12: the client computes H34 = H(H3 + H4) and root = H(H12 + H34) and compares with the trusted root. For 1 million leaves a proof is 20 hashes, 640 bytes. This powers Certificate Transparency logs, Bitcoin light clients, BitTorrent v2 piece verification and verifiable audit logs.</p>
@@ -1078,7 +1078,7 @@ def store(data, chunk_store):
 <ul>
 <li><strong>UUID v4</strong> has 122 random bits. Collisions are not a practical concern: you would need about 2.7 × 10<sup>18</sup> of them for a 50% chance of a single collision, which is a billion per second for about 86 years. Any machine can generate them offline.</li>
 <li>The problem is <strong>index locality</strong>. Random keys insert at random positions in a B-tree. Once the index is larger than memory, most inserts touch a leaf page that is not cached, causing a random read, and pages split in the middle and end up half full. In MySQL InnoDB, where the table itself is clustered by primary key, a random UUID primary key fragments the whole table. Sequential keys instead always append to the rightmost leaf, which stays hot in cache.</li>
-<li><strong>UUID v7</strong> (standardised in RFC 9562, 2024) fixes this: the first 48 bits are a Unix timestamp in milliseconds, followed by version bits and 74 random bits. IDs created later sort later, so inserts are nearly sequential while generation remains coordination-free. Newer PostgreSQL releases ship a built-in <code>uuidv7()</code> function, and libraries exist for every language.</li>
+<li><strong>UUID v7</strong> (standardised in RFC 9562, 2024) fixes this: the first 48 bits are a Unix timestamp in milliseconds, followed by version bits and 74 random bits. IDs created later sort later, so inserts are nearly sequential while generation remains coordination-free. PostgreSQL 18 (2025) ships a built-in <code>uuidv7()</code> function, and libraries exist for every language.</li>
 <li><strong>ULID</strong> predates v7 with the same idea: 48-bit millisecond timestamp plus 80 random bits, encoded as a 26-character Crockford base-32 string that sorts lexicographically, for example <code>01JEW3T7Q5X8KZ4M2N6P9R0SAB</code>.</li>
 </ul>
 

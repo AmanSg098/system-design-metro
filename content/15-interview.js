@@ -35,13 +35,13 @@ window.SD_MODULES.push({
 <table>
 <thead><tr><th>Step</th><th>45-min interview</th><th>60-min interview</th><th>Output on the board</th></tr></thead>
 <tbody>
-<tr><td>0. Intros</td><td>2–3 min</td><td>3–5 min</td><td>Nothing</td></tr>
-<tr><td>1. Requirements and scope</td><td>5 min</td><td>5–8 min</td><td>Functional list, NFRs with numbers, out of scope</td></tr>
+<tr><td>0. Intros</td><td>2–3 min</td><td>2–3 min</td><td>Nothing</td></tr>
+<tr><td>1. Requirements and scope</td><td>5 min</td><td>5–7 min</td><td>Functional list, NFRs with numbers, out of scope</td></tr>
 <tr><td>2. Estimation</td><td>3–5 min</td><td>5 min</td><td>QPS, peak, storage, bandwidth; one-line conclusions</td></tr>
 <tr><td>3. API, data model, high-level design</td><td>10–12 min</td><td>12–15 min</td><td>Endpoints, key tables, box-and-arrow diagram</td></tr>
-<tr><td>4. Deep dives and trade-offs</td><td>15 min</td><td>20–25 min</td><td>Detail on 2–3 components; alternatives compared</td></tr>
+<tr><td>4. Deep dives and trade-offs</td><td>15 min</td><td>20–22 min</td><td>Detail on 2–3 components; alternatives compared</td></tr>
 <tr><td>5. Wrap-up</td><td>2–3 min</td><td>3–5 min</td><td>Summary, bottlenecks, future work</td></tr>
-<tr><td>Questions for them</td><td>2 min</td><td>3–5 min</td><td></td></tr>
+<tr><td>Questions for them</td><td>2 min</td><td>3 min</td><td></td></tr>
 </tbody>
 </table>
 <p>Glance at the clock at the end of each step. If you are at minute 20 with no high-level diagram, cut estimation short and draw.</p>
@@ -277,7 +277,7 @@ def charge(request_id, user_id, amount_cents, db):
                    (request_id, result))
         return result
 </code></pre>
-<p>A real system must also cover the window where the provider call succeeds but the insert fails: pass the same key to the provider (as above) so its retry is also deduplicated, and put a unique constraint on the key so two concurrent retries cannot both proceed. See <em>Idempotency and delivery semantics</em> and the <em>Payment system</em> case study.</p>
+<p>A real system must also cover the window where the provider call succeeds but the insert fails: pass the same key to the provider (as above) so its retry is also deduplicated, and put a unique constraint on the key, ideally inserting an in-progress row before calling the provider, so two concurrent retries cannot both proceed (with the select-then-insert order above, both could reach the provider, and only the provider-side key would prevent a double charge). Real code should also avoid holding a database transaction open across a slow external call. See <em>Idempotency and delivery semantics</em> and the <em>Payment system</em> case study.</p>
 
 <div class="callout tip">
 <p><strong>Interview tip:</strong> when you name a technology, attach the property you need from it: "Kafka, because we need a durable, replayable log with ordering per partition" is much stronger than "Kafka, because it scales."</p>

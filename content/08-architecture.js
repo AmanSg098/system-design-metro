@@ -211,7 +211,8 @@ window.SD_MODULES.push({
 <li><strong>Uniform observability</strong>: request rate, error rate and latency for every service pair, plus distributed-trace spans (apps must still forward trace headers).</li>
 </ul>
 <pre><code data-lang="yaml"># Istio: send 95% of traffic to v1 and 5% to v2, with a 2 s timeout and retries
-apiVersion: networking.istio.io/v1beta1
+# (subsets v1 and v2 are defined in a matching DestinationRule)
+apiVersion: networking.istio.io/v1
 kind: VirtualService
 metadata:
   name: payments
@@ -409,7 +410,7 @@ redis.call("HSET", KEYS[1], "tokens", tokens, "ts", now)
 -- idle buckets expire once they would be full again anyway
 redis.call("PEXPIRE", KEYS[1], math.ceil(capacity / rate * 1000) + 1000)
 
--- ms until one token is available (for Retry-After)
+-- ms until enough tokens (cost) are available (for Retry-After)
 local wait = 0
 if allowed == 0 then wait = math.ceil((cost - tokens) / rate * 1000) end
 return { allowed, math.floor(tokens), wait }
@@ -433,7 +434,7 @@ return { allowed, math.floor(tokens), wait }
 <p>Most products accept slight overshoot on global limits; billing quotas are then reconciled from usage logs afterwards rather than enforced to the request.</p>
 
 <h3>API: telling clients what happened</h3>
-<p>Reject with <strong>HTTP 429 Too Many Requests</strong> and tell the client when to retry. <code>Retry-After</code> is standard (seconds or an HTTP date). The <code>X-RateLimit-*</code> headers are a widespread convention (GitHub, Twitter/X); an IETF draft standardises <code>RateLimit</code> and <code>RateLimit-Policy</code> headers.</p>
+<p>Reject with <strong>HTTP 429 Too Many Requests</strong> and tell the client when to retry. <code>Retry-After</code> is standard (seconds or an HTTP date). The <code>X-RateLimit-*</code> headers are a widespread but non-standard convention (GitHub, Twitter/X). The IETF HTTPAPI working group is standardising <code>RateLimit</code> and <code>RateLimit-Policy</code> header fields, but as of late 2026 that specification is still an Internet-Draft, not an RFC, and its syntax differs from the <code>X-RateLimit-*</code> style shown below.</p>
 <pre><code data-lang="http">HTTP/1.1 429 Too Many Requests
 Content-Type: application/json
 Retry-After: 12
@@ -514,7 +515,7 @@ rules:
 <ol>
 <li>By Little's law, in-flight requests = arrival rate × time in system. Checkout requests now take over 10 s, so 1,000/s × 10 s = 10,000 concurrent requests are needed, but only 4,000 threads exist. Within about 4 seconds every thread is blocked waiting on Recommendations.</li>
 <li>Checkout now fails <em>all</em> requests, including payments that never needed recommendations. Its own callers (the API gateway, mobile clients) start timing out.</li>
-<li>Clients and the gateway each retry 3 times. Recommendations, already struggling, now receives up to 4 times the traffic and gets slower still.</li>
+<li>Clients and the gateway each retry 3 times (4 attempts each). Recommendations, already struggling, now receives up to 4 × 4 = 16 times the traffic and gets slower still.</li>
 <li>Checkout's liveness checks time out because no thread is free to answer them. The orchestrator restarts instances, cutting capacity further, and cold instances arrive with empty caches.</li>
 </ol>
 <p>A non-critical widget took down revenue. Each pattern below breaks a specific link in this chain; we return to the example at the end.</p>
@@ -530,7 +531,7 @@ rules:
 
 <h3>Timeouts, and propagating deadlines</h3>
 <p>Every network call needs a timeout; many client libraries default to none or to very long values. Choose it from the dependency's latency distribution: if Pricing's p99 is 120 ms, a timeout of about 250 to 300 ms catches real failures without cutting off normal slow requests. Set both a connect timeout (short, around 100 ms within a datacenter) and a request timeout.</p>
-<p>Per-hop timeouts are not enough in deep call chains. If the user-facing budget is 1 s and service A has used 700 ms, service B should not start a 500 ms call whose answer will arrive after the caller gave up. <strong>Deadline propagation</strong> passes the absolute deadline (or remaining budget) along with the request; gRPC does this automatically with its <code>grpc-timeout</code> header. Each hop computes <code>remaining = deadline − now</code>, uses it as its timeout, and refuses to start work if it is already non-positive. This prevents "zombie" work that nobody is waiting for.</p>
+<p>Per-hop timeouts are not enough in deep call chains. If the user-facing budget is 1 s and service A has used 700 ms, service B should not start a 500 ms call whose answer will arrive after the caller gave up. <strong>Deadline propagation</strong> passes the absolute deadline (or remaining budget) along with the request; gRPC carries the deadline in its <code>grpc-timeout</code> header, and its libraries propagate it to downstream calls made with the incoming request's context. Each hop computes <code>remaining = deadline − now</code>, uses it as its timeout, and refuses to start work if it is already non-positive. This prevents "zombie" work that nobody is waiting for.</p>
 
 <h3>Retries with exponential backoff and jitter</h3>
 <p>Many failures are transient (a dropped connection, a node restarting, a leader election), so a retry often succeeds. Rules for safe retries:</p>
@@ -694,7 +695,7 @@ class CircuitBreaker:
                                        result: 2 sold, 1 in stock
 </pre>
 <p class="caption">Both requests read stock = 1 before either writes, so both sell the last item.</p>
-<p>Database transactions alone do not prevent this. At the default isolation level of PostgreSQL and MySQL (Read Committed and Repeatable Read respectively), both transactions can read 1 and both commit. Only Serializable isolation detects the conflict automatically, at the price of aborts and retries (see the ACID transactions lesson in Databases).</p>
+<p>Database transactions alone do not prevent this. At the default isolation level of PostgreSQL and MySQL (Read Committed and Repeatable Read respectively), both transactions can read 1 and both commit. Stricter isolation (Serializable, or Repeatable Read in PostgreSQL, which aborts a transaction that updates a row changed concurrently) detects the conflict, at the price of aborts and retries (see the ACID transactions lesson in Databases).</p>
 
 <h3>Fix 1: let the database do it atomically</h3>
 <p>The cheapest and most robust fix is to move the decision into a single conditional statement, so the check and the write happen atomically under the row lock the database takes anyway:</p>
@@ -774,7 +775,7 @@ return 0
 <p>ZooKeeper provides natural tokens (the zxid or the sequence number of an ephemeral sequential znode), and etcd provides the key's revision number. Both are built on consensus (Zab and Raft; see the consensus lesson), so a granted lock is durable and linearizable. The catch: the resource must check the token, which means you need control over it (your own database table can store <code>last_token</code> and use a conditional update).</p>
 
 <h3>Leases: locks with a heartbeat</h3>
-<p>A <strong>lease</strong> is a lock granted for a limited time that the holder must keep renewing. etcd leases with keep-alive and ZooKeeper ephemeral nodes (deleted when the client's session times out) are the standard implementations, and they underpin leader election in Kubernetes controllers and Kafka. Pick the lease duration as a trade-off: short (5 to 15 s) means fast failover but more risk of losing the lease during a GC pause or network blip; long means slower recovery after a crash. A holder should stop work when it cannot renew before expiry, minus a safety margin for clock drift.</p>
+<p>A <strong>lease</strong> is a lock granted for a limited time that the holder must keep renewing. etcd leases with keep-alive and ZooKeeper ephemeral nodes (deleted when the client's session times out) are the standard implementations. Leases also underpin leader election: Kubernetes controllers renew a Lease object through the API server, and Kafka before 4.0 elected its controller with a ZooKeeper ephemeral node (Kafka now uses its own Raft-based KRaft quorum). Pick the lease duration as a trade-off: short (5 to 15 s) means fast failover but more risk of losing the lease during a GC pause or network blip; long means slower recovery after a crash. A holder should stop work when it cannot renew before expiry, minus a safety margin for clock drift.</p>
 
 <h3>Choosing the right tool</h3>
 <table>
@@ -857,7 +858,7 @@ return 0
 <li><strong>Pod</strong>: the smallest unit, one or more containers sharing a network namespace and volumes (the app plus a sidecar, for example). Pods are disposable and get a new IP when recreated.</li>
 <li><strong>Deployment</strong>: manages a ReplicaSet of identical pods and performs rolling updates (create new pods, wait for readiness, remove old ones) and rollbacks.</li>
 <li><strong>Service</strong>: a stable virtual IP and DNS name in front of a changing set of pods, selected by labels. This is Kubernetes' built-in service discovery.</li>
-<li><strong>Ingress</strong> (or the newer Gateway API): layer 7 routing from outside the cluster, by host and path, with TLS termination, implemented by a controller such as NGINX or Envoy.</li>
+<li><strong>Ingress</strong> (or its successor, the Gateway API): layer 7 routing from outside the cluster, by host and path, with TLS termination, implemented by a controller such as Envoy Gateway, Traefik or a vendor NGINX controller. The Ingress API is frozen and the community ingress-nginx controller was retired in March 2026, so new clusters should prefer the Gateway API.</li>
 <li><strong>HorizontalPodAutoscaler (HPA)</strong>: adjusts replica count to keep a metric (CPU utilisation, or custom metrics like queue depth) near a target. A cluster autoscaler adds nodes when pods cannot be scheduled.</li>
 <li>Also: <strong>ConfigMaps/Secrets</strong> for configuration, <strong>StatefulSets</strong> for pods needing stable identity and storage, <strong>namespaces</strong> for team isolation, and resource <strong>requests/limits</strong> used for scheduling.</li>
 </ul>
@@ -907,12 +908,12 @@ spec:
 <p>Kubernetes is powerful but not free: upgrades every few months, networking (CNI), ingress, observability and security policy all need ownership. Managed offerings (EKS, GKE, AKS) run the control plane, but a team of roughly 2 or more platform engineers is common once a company has dozens of services.</p>
 
 <h3>Serverless functions (FaaS)</h3>
-<p>With AWS Lambda, Google Cloud Functions/Cloud Run or Azure Functions, you upload a handler and the provider runs it in response to events (HTTP requests, queue messages, file uploads, schedules), scaling from zero to thousands of concurrent instances and billing per invocation and per unit of execution time. No servers, no idle cost, built-in scaling.</p>
+<p>With AWS Lambda, Google Cloud Run functions (formerly Cloud Functions) or Azure Functions, you upload a handler and the provider runs it in response to events (HTTP requests, queue messages, file uploads, schedules), scaling from zero to thousands of concurrent instances and billing per invocation and per unit of execution time. No servers, no idle cost, built-in scaling.</p>
 <h4>Cold starts</h4>
-<p>When no warm instance is available, the platform must create a sandbox, load your code and initialise the runtime. For small Node.js or Python functions this typically adds around 100 to 500 ms; for JVM functions with large frameworks it can be several seconds. Mitigations: keep packages small, initialise lazily, use provisioned concurrency (pre-warmed instances you pay for), or snapshot-based start (Lambda SnapStart for Java).</p>
+<p>When no warm instance is available, the platform must create a sandbox, load your code and initialise the runtime. For small Node.js or Python functions this typically adds around 100 to 500 ms; for JVM functions with large frameworks it can be several seconds. Mitigations: keep packages small, initialise lazily, use provisioned concurrency (pre-warmed instances you pay for), or snapshot-based start (Lambda SnapStart, originally for Java and since extended to Python and .NET).</p>
 <h4>Limits that shape designs</h4>
 <ul>
-<li>Maximum execution time (15 minutes on Lambda), so long jobs must be split or moved to containers.</li>
+<li>Maximum execution time (30 minutes for standard Lambda functions since November 2026, up from the long-standing 15 minutes), so long jobs must be split, orchestrated with a workflow service, or moved to containers.</li>
 <li>Payload limits (6 MB for synchronous Lambda invocations), memory caps (up to 10 GB), ephemeral local disk.</li>
 <li>Account concurrency limits (Lambda's default is 1,000 concurrent executions per region, raisable).</li>
 <li>Stateless instances and connection storms: 1,000 concurrent functions each opening a database connection can exhaust PostgreSQL. Use a connection pooler such as RDS Proxy or PgBouncer.</li>
@@ -923,7 +924,7 @@ spec:
 <p><strong>Worked example:</strong> Using Lambda's published list prices of about $0.20 per million requests and about $0.0000167 per GB-second (prices vary by region and change over time), a function with 512 MB memory and 200 ms average duration costs 0.5 GB × 0.2 s = 0.1 GB-s per call.</p>
 <ul>
 <li><strong>Spiky internal tool, 10 million calls/month</strong>: 10M × 0.1 = 1M GB-s ≈ $16.70, plus $2 of requests ≈ $19/month, with zero cost on idle nights. Two always-on small VMs for redundancy would cost more and sit idle most of the day. Serverless wins.</li>
-<li><strong>Steady API at 500 requests/s</strong>: 500 × 2.59M seconds/month ≈ 1.3 billion calls. Compute: 1.3B × 0.1 = 130M GB-s ≈ $2,160; requests ≈ $260; total ≈ $2,420/month before any API gateway charges. The same load needs about 500 × 0.2 = 100 concurrent requests in flight; a few container instances with 4 vCPUs each, at roughly $100 to $150/month apiece, comfortably handle it for a few hundred dollars. Containers win by several times.</li>
+<li><strong>Steady API at 500 requests/s</strong>: 500 × 2.59M seconds/month ≈ 1.3 billion calls. Compute: 1.3B × 0.1 = 130M GB-s ≈ $2,160; requests ≈ $260; total ≈ $2,420/month before any API gateway charges. The same load needs about 500 × 0.2 = 100 concurrent requests in flight; assuming most of the 200 ms is spent waiting on I/O rather than burning CPU, a few container instances with 4 vCPUs each, at roughly $100 to $150/month apiece, comfortably handle it for a few hundred dollars. Containers win by several times.</li>
 </ul>
 <p>The rule of thumb: serverless is cheapest for low, spiky or unpredictable traffic; for sustained high utilisation, paying for provisioned capacity is cheaper.</p>
 </div>

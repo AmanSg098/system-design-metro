@@ -42,7 +42,7 @@ window.SD_MODULES.push({
 <li>Each payment produces about 5 state transitions and 2 ledger transactions (authorization hold, capture with fee) of 2–3 entries each → ~6 ledger entries per payment → <strong>60 million ledger rows/day</strong>, ~700 rows/s average, ~7,000/s at peak.</li>
 <li>Ledger row ≈ 200 bytes with indexes → 60M × 200 B = <strong>12 GB/day</strong>, ~4.4 TB/year. Financial records are commonly retained 7+ years → ~30 TB, so old partitions move to cheaper storage.</li>
 <li>Webhooks: ~3 per payment → 30M/day ≈ 350/s average.</li>
-<li>Idempotency keys: 10M/day × ~1 KB (stored response) = 10 GB/day, kept 24–72 hours → under 30 GB.</li>
+<li>Idempotency keys: 10M/day × ~1 KB (stored response) = 10 GB/day, kept 24–72 hours → 10–30 GB.</li>
 </ul>
 <p>Conclusion: write volume fits comfortably in a relational database (a well-tuned primary does thousands of small transactions per second), and we can shard by merchant or account later. The hard constraint is <strong>hot rows</strong>: a platform fee account credited on every payment would see 1,200 updates/s on a single row. We handle that in the deep dives.</p>
 
@@ -139,7 +139,7 @@ CREATE TABLE outbox (id BIGSERIAL PRIMARY KEY, topic TEXT, payload JSONB,
 <li>The client calls <code>POST /v1/payments</code> with the token and an idempotency key.</li>
 <li>The payment service inserts the idempotency record (<code>in_progress</code>) and the payment row (<code>CREATED</code>) in one transaction.</li>
 <li>It creates a <code>payment_attempt</code>, moves the payment to <code>PROCESSING</code>, and calls the PSP passing the attempt id as the PSP's own idempotency key.</li>
-<li>On a definitive reply it updates the state, posts ledger entries and writes an outbox event — all in one database transaction — then stores the response against the idempotency key.</li>
+<li>On a definitive reply it updates the state, posts ledger entries, writes an outbox event and stores the response against the idempotency key (status <code>done</code>) — all in one database transaction, so a crash can never leave the money recorded but the key stuck at <code>in_progress</code>.</li>
 <li>Webhooks confirm or update asynchronously (3-D Secure completion, capture, refunds, disputes).</li>
 <li>Reconciliation compares our ledger with the PSP's settlement file daily.</li>
 </ol>
@@ -161,7 +161,7 @@ CREATE TABLE outbox (id BIGSERIAL PRIMARY KEY, topic TEXT, payload JSONB,
                │AUTHORIZED│────────▶│ CAPTURED │───────▶│ REFUNDED │
                └──────────┘         └──────────┘        └──────────┘
 </pre>
-<p class="caption">Transitions only move forward; UNKNOWN is a first-class state, resolved by querying the PSP or by a webhook.</p>
+<p class="caption">Transitions only move forward; UNKNOWN is a first-class state, resolved (to AUTHORIZED or FAILED) by querying the PSP or by a webhook.</p>
 
 <h3>6. Deep dives</h3>
 <h4>Idempotency end to end</h4>
@@ -205,7 +205,7 @@ COMMIT;</code></pre>
 <p><strong>Reconciliation</strong> is the safety net that catches what every other mechanism missed. Each day the PSP publishes a settlement file listing every charge, refund, fee and payout. A batch job matches each line to our records by <code>psp_reference</code> and amount, producing three buckets: matched; in PSP but not ours (typically a timeout we never resolved — auto-fix by posting the missing transaction); and ours but not PSP's, or amount mismatches (routed to a human finance queue). A second pass matches PSP payouts to bank statement lines. Mature teams run this continuously, not only nightly, and alert on the unmatched total in currency units, not just the count.</p>
 
 <h4>Reducing PCI scope with tokenization</h4>
-<p>Any system that stores, processes or transmits card numbers falls under the full PCI DSS assessment. By rendering card fields inside the PSP's iframe or SDK, the card number travels directly from the browser to the PSP and we receive a token, plus display metadata (brand, last four digits, expiry). Our compliance burden shrinks to the much smaller self-assessment for merchants who fully outsource card handling. Saved cards are stored as PSP customer and payment-method tokens; the token is useless outside our PSP account.</p>
+<p>Any system that stores, processes or transmits card numbers falls under the full PCI DSS assessment. By rendering card fields inside the PSP's iframe or SDK, the card number travels directly from the browser to the PSP and we receive a token, plus display metadata (brand, last four digits, expiry). Our cardholder-data environment shrinks to almost nothing: a smaller merchant that fully outsources card capture this way can typically validate with the short self-assessment questionnaire SAQ A (under PCI DSS v4.x, all payment fields must sit inside the PSP's iframe and the merchant must still protect the page that hosts it). At our volume (card-brand Level 1, over 6 million transactions a year) the brands still require an annual Report on Compliance by a Qualified Security Assessor rather than a self-assessment, but it covers a far smaller scope. Saved cards are stored as PSP customer and payment-method tokens; the token is useless outside our PSP account.</p>
 
 <h3>7. Bottlenecks, failure modes and trade-offs</h3>
 <table><thead><tr><th>Failure</th><th>Effect without care</th><th>Mitigation</th></tr></thead><tbody>
@@ -335,7 +335,7 @@ COMMIT;</code></pre>
 <li>A 50,000-seat stadium, 2 million fans arriving within ~5 minutes of on-sale.</li>
 <li>If every fan refreshed the seat map every 2 seconds we would face 2M / 2 = <strong>1M requests/s</strong> against one event — impossible to serve from the inventory database and pointless, since only 50k seats exist.</li>
 <li>At ~3 seats per order the event sells out in roughly 17,000 orders. If checkout takes about 3 minutes and we admit 1,500 shoppers per minute, about 4,500 people shop concurrently and the sale completes in roughly 12–15 minutes (plus resales of expired holds).</li>
-<li>Admitted shoppers generate a few hold attempts each → well under 100 hold writes/s. The database is not the problem; <strong>the crowd is</strong>. That is the argument for a waiting room.</li>
+<li>Admitting 1,500 shoppers/min is 25 per second; at a few hold attempts each that is <strong>on the order of 100 hold writes/s</strong>. The database is not the problem; <strong>the crowd is</strong>. That is the argument for a waiting room.</li>
 <li>Seat map payload: 50k seats as JSON is ~2 MB; as a per-section availability bitmap it is 50,000 bits ≈ 6 KB, cheap to cache and push.</li>
 </ul>
 
@@ -420,16 +420,17 @@ CREATE TABLE tickets (
 <h4>Preventing double booking: three approaches</h4>
 <p><strong>Pessimistic locking.</strong> <code>SELECT … FOR UPDATE</code> the requested seat rows (sorted by seat id to avoid deadlocks), check they are free, update them, commit. Correct and easy to reason about; locks are held for one short transaction. Under heavy contention, waiting transactions pile up behind hot rows.</p>
 <p><strong>Optimistic, conditional update.</strong> Do the check and the write in one statement and verify the row count:</p>
-<pre><code data-lang="sql">UPDATE event_seats
+<pre><code data-lang="sql">BEGIN;
+UPDATE event_seats
    SET status = 'HELD', hold_id = 'h_7Qa',
        hold_expires_at = now() + interval '10 minutes', version = version + 1
  WHERE event_id = 9001
    AND seat_id IN ('B12-R4-S7', 'B12-R4-S8')
    AND (status = 'AVAILABLE'
         OR (status = 'HELD' AND hold_expires_at &lt; now()));
--- rows updated must equal 2; otherwise ROLLBACK and return 409</code></pre>
-<p>No read-then-write gap, no long-held locks, and losers fail fast instead of queueing. This is our default.</p>
-<p><strong>Redis holds.</strong> <code>SET hold:9001:B12-R4-S7 h_7Qa NX EX 600</code> per seat, wrapped in a Lua script so a multi-seat hold is all-or-nothing. Extremely fast and naturally expiring, which makes it attractive as a <em>front filter</em> during on-sales. But Redis is not the system of record: with asynchronous replication a failover can lose recent holds and two buyers could both believe they hold a seat. So Redis holds can absorb contention, but the database conditional update and the <code>UNIQUE (event_id, seat_id)</code> constraint on tickets remain the source of truth (see <em>Architecture &amp; resilience patterns</em>, concurrency and locking).</p>
+-- rows updated must equal 2: COMMIT; otherwise ROLLBACK and return 409</code></pre>
+<p>No read-then-write gap and no long-held locks. A competing statement waits only for the in-flight transaction on the same row, then re-checks the WHERE clause against the committed row (PostgreSQL's READ COMMITTED behaviour) and fails fast. This is our default.</p>
+<p><strong>Redis holds.</strong> <code>SET hold:9001:B12-R4-S7 h_7Qa NX EX 600</code> per seat, wrapped in a Lua script so a multi-seat hold is all-or-nothing (in Redis Cluster the keys need a shared hash tag, such as {9001}, so the script runs on one shard). Extremely fast and naturally expiring, which makes it attractive as a <em>front filter</em> during on-sales. But Redis is not the system of record: with asynchronous replication a failover can lose recent holds and two buyers could both believe they hold a seat. So Redis holds can absorb contention, but the database conditional update and the <code>UNIQUE (event_id, seat_id)</code> constraint on tickets remain the source of truth (see <em>Architecture &amp; resilience patterns</em>, concurrency and locking).</p>
 <table><thead><tr><th>Approach</th><th>Strengths</th><th>Weaknesses</th><th>Use</th></tr></thead><tbody>
 <tr><td>SELECT FOR UPDATE</td><td>Simple, strongly correct</td><td>Lock queues on hot seats, deadlock care</td><td>Low-contention events</td></tr>
 <tr><td>Conditional UPDATE</td><td>Atomic, fails fast, no extra system</td><td>Retries needed on conflict</td><td>Default for holds</td></tr>
@@ -440,7 +441,7 @@ CREATE TABLE tickets (
 <h4>Hold expiry meets payment</h4>
 <p>The nasty race: a buyer's payment succeeds at 10:00:59 but the 10-minute hold expired at 10:00:58 and the seat was resold. Two rules prevent it:</p>
 <ol>
-<li>When checkout starts, the hold moves to <code>PAYMENT_PENDING</code> and gets a short grace extension (say 5 minutes). Expiry logic never steals a <code>PAYMENT_PENDING</code> seat until the grace window ends.</li>
+<li>When checkout starts, the hold moves to <code>PAYMENT_PENDING</code> and gets a short grace extension (say 5 minutes). This is itself a conditional update — it succeeds only if the seats still carry this hold id and <code>hold_expires_at</code> is still in the future — and it pushes <code>hold_expires_at</code> on the seat rows forward, so the hold predicate never steals a <code>PAYMENT_PENDING</code> seat until the grace window ends. A checkout that starts after expiry is refused.</li>
 <li>Use <strong>authorize then capture</strong>. Authorize the card (no money moves yet), then confirm the booking with a conditional update that requires the seats still to carry this hold id. If confirmation succeeds, capture; if it fails, void the authorization. The customer is never charged for seats they did not get.</li>
 </ol>
 <pre class="diagram">
@@ -565,7 +566,7 @@ CREATE TABLE tickets (
       level: "Advanced",
       summary: "A Dynamo-style, always-writable key-value store built from consistent hashing, replication, quorums, vector clocks, hinted handoff, Merkle anti-entropy, gossip and an LSM engine.",
       body: `
-<p>"Design a key-value store" is the case study that tests whether you can assemble the distributed-systems toolbox into one coherent system. The problem is easy to state — <code>get(key)</code> and <code>put(key, value)</code> across hundreds of machines — but every requirement forces a classic technique: data larger than one machine needs partitioning, machine failure needs replication, replication needs a consistency policy, concurrent writes need versioning, and recovering from failure needs anti-entropy. We follow the design popularized by Amazon's Dynamo paper (2007), which also shaped Cassandra and Riak: a leaderless, highly available store with tunable consistency.</p>
+<p>"Design a key-value store" is the case study that tests whether you can assemble the distributed-systems toolbox into one coherent system. The problem is easy to state — <code>get(key)</code> and <code>put(key, value)</code> across hundreds of machines — but every requirement forces a classic technique: data larger than one machine needs partitioning, machine failure needs replication, replication needs a consistency policy, concurrent writes need versioning, and recovering from failure needs anti-entropy. We follow the design popularized by Amazon's Dynamo paper (2007), which also shaped Cassandra and Riak: a leaderless, highly available store with tunable consistency. Note that today's Amazon DynamoDB service shares the name but not this architecture: per its 2022 USENIX ATC paper, each partition is replicated by a Multi-Paxos group whose leader serves all writes and strongly consistent reads.</p>
 
 <h3>1. Requirements</h3>
 <h4>Functional</h4>
@@ -579,7 +580,7 @@ CREATE TABLE tickets (
 <li><strong>Always writable</strong>: accept writes during node failures and network partitions (an AP system in CAP terms).</li>
 <li>Low latency: p99 &lt; 10 ms inside a data center.</li>
 <li><strong>Incremental scalability</strong>: add or remove nodes without downtime and with minimal data movement.</li>
-<li>Durability: no acknowledged write lost if fewer than N replicas fail permanently.</li>
+<li>Durability: an acknowledged write is on at least W replicas, so it survives up to W−1 permanent replica losses immediately and up to N−1 once it has propagated to all N.</li>
 <li>Decentralized: no single master; every node runs the same code.</li>
 </ul>
 <h4>Out of scope</h4>
@@ -671,7 +672,7 @@ DELETE /kv/user:42:cart?w=2   { "context": "..." }   → writes a tombstone</cod
 <div class="callout example">
 <p><strong>Worked example:</strong> a shopping cart key is written via node A, producing <code>[A:1]</code>, then updated via A again: <code>[A:2]</code>. A partition splits the cluster. One client adds a book via node B → <code>[A:2, B:1]</code>; another adds a lamp via node C → <code>[A:2, C:1]</code>. Neither dominates the other, so a later read returns both siblings with the merged context <code>[A:2, B:1, C:1]</code>. The client merges the carts (book and lamp) and writes back via A, producing <code>[A:3, B:1, C:1]</code>, which supersedes both siblings everywhere.</p>
 </div>
-<p>The costs: clients must merge siblings, and vectors grow with the number of coordinators, so implementations cap their size and prune the oldest entries (risking a false conflict, never a lost one). <strong>CRDTs</strong> — data types such as counters and observed-remove sets that merge automatically — remove the burden from the application for many use cases.</p>
+<p>The costs: clients must merge siblings, and vectors grow with the number of coordinators, so implementations cap their size and prune the oldest entries (ancestry can then no longer be derived exactly, which can surface spurious siblings; the Dynamo paper reports this was not a problem in production). <strong>CRDTs</strong> — data types such as counters and observed-remove sets that merge automatically — remove the burden from the application for many use cases.</p>
 
 <h4>Handling failures: hinted handoff, read repair, Merkle trees</h4>
 <ul>
@@ -695,7 +696,7 @@ DELETE /kv/user:42:cart?w=2   { "context": "..." }   → writes a tombstone</cod
 <tr><td>Clock skew with LWW</td><td>Newer write lost</td><td>NTP monitoring, vector clocks or client-supplied versions</td></tr>
 <tr><td>Correlated failures</td><td>All N replicas in one rack</td><td>Rack- and zone-aware replica placement</td></tr>
 </tbody></table>
-<p>The big trade-off is <strong>availability versus consistency</strong>. This design chooses availability: writes succeed during partitions and conflicts are resolved later. A CP alternative — ranges replicated by Raft groups with a leader per range, as in etcd, TiKV or CockroachDB's storage layer — gives linearizable reads and writes and no siblings, at the cost of rejecting writes in a minority partition and paying leader round trips. In an interview, ask which the product needs: a shopping cart prefers "never lose an add", a configuration store or lock service needs linearizability.</p>
+<p>The big trade-off is <strong>availability versus consistency</strong>. This design chooses availability: writes succeed during partitions and conflicts are resolved later. A CP alternative — data replicated by Raft, either as a single group (etcd) or as one group with its own leader per range (TiKV, CockroachDB's storage layer) — gives linearizable reads and writes and no siblings, at the cost of rejecting writes in a minority partition and paying leader round trips. In an interview, ask which the product needs: a shopping cart prefers "never lose an add", a configuration store or lock service needs linearizability.</p>
 <div class="callout tip">
 <p><strong>Interview tip:</strong> build the design incrementally — single node with LSM, then partitioning, then replication, then quorums, then conflict handling, then failure recovery — and name the requirement that forces each step. It shows reasoning instead of a memorized list of Dynamo features.</p>
 </div>
@@ -880,7 +881,7 @@ CREATE TABLE job_runs (
    Side services: lease reaper · DAG orchestrator · metrics, alerts
 </pre>
 <p class="caption">Schedulers decide when, queues buffer, workers execute; the job store is the single source of truth.</p>
-<p>The flow for one occurrence: (1) the scheduler that owns the job's partition notices it is due; (2) in one transaction it inserts a <code>job_runs</code> row for <code>(job_id, scheduled_for)</code> and advances <code>jobs.next_run_at</code> to the next cron occurrence; (3) it enqueues the run id on a dispatch queue; (4) a worker pulls it, takes a lease and runs the task, heartbeating; (5) on completion the worker reports status, conditional on still owning the lease; (6) failures move the run to <code>RETRY_WAIT</code> with a backoff time, and the scheduler re-enqueues it when due.</p>
+<p>The flow for one occurrence: (1) the scheduler that owns the job's partition notices it is due; (2) in one transaction it inserts a <code>job_runs</code> row for <code>(job_id, scheduled_for)</code> and advances <code>jobs.next_run_at</code> to the next cron occurrence; (3) it enqueues the run id on a dispatch queue (a sweeper re-enqueues runs left <code>QUEUED</code> too long, covering a crash between the commit and the enqueue); (4) a worker pulls it, takes a lease and runs the task, heartbeating; (5) on completion the worker reports status, conditional on still owning the lease; (6) failures move the run to <code>RETRY_WAIT</code> with a backoff time, and the scheduler re-enqueues it when due.</p>
 
 <h3>6. Deep dives</h3>
 <h4>Finding due jobs: polling, timing wheels or delayed queues</h4>
@@ -1073,7 +1074,7 @@ def on_failure(run, error, policy):
 <li>Collected every 10 s → 100M / 10 = <strong>10 million samples/s</strong>.</li>
 <li>Raw sample = 8-byte timestamp + 8-byte float = 16 bytes → 160 MB/s → ~13.8 TB/day uncompressed.</li>
 <li>With Gorilla-style compression (the paper reports about 1.37 bytes per sample on average) → ~14 MB/s → <strong>~1.2 TB/day</strong>. 15 days of raw data = 18 TB; replicated 3× = 54 TB. Very manageable.</li>
-<li>5-minute rollups store min, max, sum and count: 288 points/day × 100M series ≈ 29B points/day × ~8 bytes ≈ 230 GB/day → 90 days ≈ 21 TB. 1-hour rollups: 2.4B points/day × 8 B ≈ 19 GB/day → 2 years ≈ 14 TB.</li>
+<li>5-minute rollups store min, max, sum and count: 288 points/day × 100M series ≈ 29B points/day × ~8 bytes (four compressed aggregates) ≈ 230 GB/day → 90 days ≈ 21 TB. 1-hour rollups: 2.4B points/day × 8 B ≈ 19 GB/day → 2 years ≈ 14 TB.</li>
 <li>Index: ~1 KB of label metadata and postings per active series → ~100 GB of index for the in-memory head, sharded across ingesters.</li>
 <li>Queries: 10,000 open dashboards × 20 panels refreshing every 30 s ≈ 6,700 queries/s, plus ~500,000 alert rules evaluated every 60 s ≈ 8,300/s. Caching and pre-aggregation matter.</li>
 </ul>
@@ -1325,7 +1326,7 @@ GET /v1/ads/ad_5531/clicks?from=2027-02-01T10:00Z&amp;to=2027-02-01T11:00Z&amp;g
 GET /v1/ads/top?window=5m&amp;n=100&amp;country=US
   → { "window_end": "2027-02-01T10:05Z", "ads": [ { "ad_id": "ad_901", "clicks": 18233 }, ... ] }</code></pre>
 <pre><code data-lang="json">{ "click_id": "ck_im_7Gk2", "ad_id": "ad_5531", "campaign_id": "cmp_88",
-  "event_time": 1801562410123, "received_time": 1801562410170,
+  "event_time": 1801476010123, "received_time": 1801476010170,
   "ip": "203.0.113.7", "user_agent": "...", "country": "IN", "device": "mobile",
   "placement": "pub_441/slot_2" }</code></pre>
 <p>Responses label numbers as <code>preliminary</code> (streaming) or <code>final</code> (reconciled), so dashboards and billing never confuse the two.</p>
@@ -1351,7 +1352,7 @@ ORDER BY (ad_id, minute, country, device);
 CREATE TABLE top_ads (window_end DateTime, filter String, rank UInt16,
                       ad_id String, clicks UInt64)
 ENGINE = ReplacingMergeTree ORDER BY (window_end, filter, rank);</code></pre>
-<p>The key detail is that rows are <strong>keyed and replaced, not incremented</strong>. A replayed window writes the same key again with the full count, so retries overwrite instead of double counting.</p>
+<p>The key detail is that rows are <strong>keyed and replaced, not incremented</strong>. A replayed window writes the same key again with the full count, so retries overwrite instead of double counting. One caveat: ReplacingMergeTree removes the older duplicates only during background merges, so until a merge runs both rows exist. Queries must therefore read with <code>FINAL</code> (or pick the highest version per key with <code>argMax</code>), otherwise a plain <code>sum(clicks)</code> can double count.</p>
 
 <h3>5. High-level design</h3>
 <pre class="diagram">
@@ -1391,7 +1392,7 @@ ENGINE = ReplacingMergeTree ORDER BY (window_end, filter, rank);</code></pre>
  version) or side output → batch reconciliation catches it
 </pre>
 <p class="caption">The watermark trades latency for completeness: a longer delay waits for more stragglers.</p>
-<p>Events that arrive after the watermark are handled in layers: within an <strong>allowed lateness</strong> period (say 5 minutes) the window is re-emitted with an updated count and higher version, which the OLAP upsert absorbs; beyond that, events go to a late side output and are counted by the batch job. Event time comes from the click server's receive timestamp, not the user's device clock, which can be wildly wrong. An idle Kafka partition would hold back the watermark, so partitions with no data for a while are marked idle. For "top ads in the last 5 minutes" we use a <strong>hopping window</strong> (5 minutes long, advancing every minute) computed cheaply by summing the five latest one-minute aggregates per ad and keeping a heap of the top N.</p>
+<p>Events that arrive after the watermark are handled in layers: within an <strong>allowed lateness</strong> period (say 5 minutes) the window is re-emitted with an updated count and higher version, which the OLAP upsert absorbs; beyond that, events go to a late side output and are counted by the batch job. Event time (<code>event_time</code>) is stamped by our click server when the click request arrives, not taken from the user's device clock, which can be wildly wrong; <code>received_time</code> records when the pipeline ingested the event and is used to measure lag. An idle Kafka partition would hold back the watermark, so partitions with no data for a while are marked idle. For "top ads in the last 5 minutes" we use a <strong>hopping window</strong> (5 minutes long, advancing every minute) computed cheaply by summing the five latest one-minute aggregates per ad and keeping a heap of the top N.</p>
 
 <h4>Exactly-once counts and deduplication</h4>
 <p>Duplicates come from everywhere: users double-click, browsers retry, click servers retry produces, and the stream processor itself replays events after a crash. We defend at each layer:</p>
@@ -1400,9 +1401,10 @@ ENGINE = ReplacingMergeTree ORDER BY (window_end, filter, rank);</code></pre>
 <li><strong>Producer:</strong> Kafka's idempotent producer removes duplicates caused by its own retries.</li>
 <li><strong>Dedup operator:</strong> key by <code>click_id</code> and keep a "seen" flag in state with a TTL of about an hour. A second event with the same id is dropped. (Same impression clicked again after an hour is treated as a new click and usually caught by fraud rules.)</li>
 <li><strong>Processor state:</strong> Flink-style checkpointing periodically snapshots all operator state together with the Kafka offsets it corresponds to. After a crash the job restores both and reprocesses from those offsets, so state reflects each event exactly once.</li>
-<li><strong>Sink:</strong> output is an <em>idempotent upsert</em> keyed by <code>(ad_id, minute, dimensions)</code> carrying the full count. Reprocessing writes the same row again; nothing is incremented twice. (A transactional Kafka sink with two-phase commit is the alternative when the consumer is another stream.)</li>
+<li><strong>Sink:</strong> output is an <em>idempotent upsert</em> keyed by <code>(ad_id, minute, dimensions)</code> carrying the full count. Reprocessing writes the same row again; nothing is incremented twice. (A transactional Kafka sink with two-phase commit, committed when each checkpoint completes, is the alternative when the consumer is another stream; downstream consumers must then read with <code>isolation.level=read_committed</code>.)</li>
 </ol>
 <pre><code data-lang="sql">-- Streaming SQL sketch (Flink SQL style)
+-- dedup state expires via table.exec.state.ttl = 1 h
 CREATE VIEW clicks_dedup AS
 SELECT * FROM (
   SELECT *, ROW_NUMBER() OVER (PARTITION BY click_id ORDER BY proc_time) AS rn
@@ -1447,7 +1449,7 @@ GROUP BY ad_id, country, device, TUMBLE(event_time, INTERVAL '1' MINUTE);</code>
 <li><strong>Stream processor crash:</strong> restores from the last checkpoint and replays; idempotent upserts make the replay harmless. Checkpoint interval (say 30–60 s) bounds replay time.</li>
 <li><strong>Kafka unavailable:</strong> click servers keep redirecting users and spool events to local disk, then drain — losing clicks costs revenue, blocking redirects costs users.</li>
 <li><strong>Dedup state lost or TTL too short:</strong> duplicates slip into preliminary counts; batch reconciliation corrects billing, and the discrepancy alert fires.</li>
-<li><strong>OLAP ingestion slow:</strong> Kafka buffers aggregates; dashboards lag but nothing is lost.</li>
+<li><strong>OLAP ingestion slow:</strong> the sink back-pressures the stream job and raw clicks wait in Kafka; dashboards lag but nothing is lost.</li>
 <li><strong>Watermark stalls:</strong> an idle or lagging partition freezes all windows; use idleness detection and alert on watermark lag.</li>
 </ul>
 <p>Trade-offs: <strong>latency versus completeness</strong> (watermark delay and allowed lateness); <strong>exact versus approximate</strong> — click totals must be exact, but unique-user counts can use HyperLogLog sketches at a fraction of the memory (see <em>Data processing</em>, probabilistic structures); <strong>pre-aggregation versus flexibility</strong> — every dimension added to the minute table multiplies its rows, so rare ad-hoc slices are answered from raw data in the warehouse instead.</p>

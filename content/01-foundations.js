@@ -277,7 +277,7 @@ non_functional:
 <tr><td>2<sup>50</sup></td><td>1 quadrillion (10<sup>15</sup>)</td><td>Peta</td><td>1 PB</td></tr>
 </tbody>
 </table>
-<p>Handy sizes: an ASCII character is 1 byte (UTF-8 non-Latin characters take 2–4); an int is 4 bytes; a long, timestamp or 64-bit ID is 8 bytes; a UUID is 16 bytes. A short text record with metadata is roughly 0.5–1 KB; a compressed phone photo is about 0.2–3 MB; a minute of 1080p video is very roughly 50–100 MB.</p>
+<p>Handy sizes: an ASCII character is 1 byte (in UTF-8, non-ASCII characters take 2–4); an int is 4 bytes; a long, timestamp or 64-bit ID is 8 bytes; a UUID is 16 bytes. A short text record with metadata is roughly 0.5–1 KB; a compressed phone photo is about 0.2–3 MB; a minute of 1080p video is very roughly 50–100 MB.</p>
 
 <h3>Latency numbers every programmer should know</h3>
 <p>These figures were popularised by Jeff Dean and Peter Norvig. Hardware has improved since, so treat them as orders of magnitude, not benchmarks. What matters is the ratios.</p>
@@ -291,15 +291,15 @@ non_functional:
 <tr><td>Compress 1 KB with a fast compressor</td><td>about 3–10 µs</td><td></td></tr>
 <tr><td>Send 1 KB over a 1 Gbps network</td><td>10 µs</td><td></td></tr>
 <tr><td>Random 4 KB read from SSD</td><td>about 20–150 µs</td><td>NVMe at the low end</td></tr>
-<tr><td>Read 1 MB sequentially from memory</td><td>about 250 µs</td><td></td></tr>
+<tr><td>Read 1 MB sequentially from memory</td><td>about 50–250 µs</td><td>250 µs is the classic figure; modern DRAM is faster</td></tr>
 <tr><td>Round trip within a data center</td><td>500 µs</td><td>0.5 ms</td></tr>
-<tr><td>Read 1 MB sequentially from SSD</td><td>about 1 ms</td><td></td></tr>
+<tr><td>Read 1 MB sequentially from SSD</td><td>about 0.2–2 ms</td><td>NVMe at the low end, SATA at the high end</td></tr>
 <tr><td>HDD disk seek</td><td>10 ms</td><td>Why random IO on spinning disks hurts</td></tr>
-<tr><td>Read 1 MB sequentially from HDD</td><td>about 20–30 ms</td><td></td></tr>
+<tr><td>Read 1 MB sequentially from HDD</td><td>about 5–20 ms</td><td>Older tables say 20–30 ms; modern drives stream about 200 MB/s</td></tr>
 <tr><td>Packet round trip California → Netherlands → California</td><td>150 ms</td><td>Bounded by the speed of light in fibre</td></tr>
 </tbody>
 </table>
-<p>Lessons from the table: memory is about 1,000x faster than a datacenter round trip; sequential reads beat random reads; avoid cross-continent round trips on the critical path; compress before sending over the network when bandwidth is the bottleneck.</p>
+<p>Lessons from the table: a memory reference is thousands of times faster than a datacenter round trip; sequential reads beat random reads; avoid cross-continent round trips on the critical path; compress before sending over the network when bandwidth is the bottleneck.</p>
 
 <h3>Availability nines</h3>
 <table>
@@ -466,7 +466,7 @@ print(f"media {media_tb_day*365*years/1e3:.0f} PB before replication")
 <tr><td>1,000</td><td>about 99.996%</td></tr>
 </tbody>
 </table>
-<p>So with 100-way fan-out, a backend's p99 becomes the user's <em>median</em>. This is the core point of Dean and Barroso's paper "The Tail at Scale". Mitigations: <strong>hedged requests</strong> (send a duplicate to another replica if the first has not answered by the p95 time), <strong>tied requests</strong>, reducing fan-out, timeouts with partial results, and attacking tail causes (GC tuning, avoiding head-of-line blocking).</p>
+<p>So with 100-way fan-out, most user requests (about 63%) are slower than a single backend's p99: the backend's tail becomes the user's typical experience. This is the core point of Dean and Barroso's paper "The Tail at Scale". Mitigations: <strong>hedged requests</strong> (send a duplicate to another replica if the first has not answered by the p95 time), <strong>tied requests</strong>, reducing fan-out, timeouts with partial results, and attacking tail causes (GC tuning, avoiding head-of-line blocking).</p>
 
 <h3>Little's law: concurrency = arrival rate × time in system</h3>
 <p>For any stable system, <strong>L = λ × W</strong>: the average number of items in the system (L) equals the arrival rate (λ) times the average time each spends inside (W). It holds regardless of distribution, which makes it extremely practical.</p>
@@ -509,7 +509,7 @@ def mm1_latency(service_s, util):      # M/M/1 time in system
 
 print(round(fanout_slow(100), 2))      # 0.63
 print(littles_L(2000, 0.25))           # 500.0
-print(mm1_latency(0.010, 0.9))         # 0.1 s
+print(round(mm1_latency(0.010, 0.9), 3))  # 0.1 s
 </code></pre>
 
 <h3>Finding the bottleneck</h3>
@@ -596,7 +596,7 @@ print(mm1_latency(0.010, 0.9))         # 0.1 s
 <p class="caption">The life of an HTTPS request, with the course module that covers each hop.</p>
 
 <h3>1. The browser checks what it already knows</h3>
-<p>The browser parses the URL into scheme (<code>https</code>), host (<code>shop.example.com</code>), path and query. If the domain is on the HSTS list it will refuse plain HTTP. Then it checks local caches: a service worker might answer offline; the HTTP cache might hold a fresh copy (governed by <code>Cache-Control</code> headers), in which case no network request happens at all. The fastest request is the one you never send.</p>
+<p>The browser parses the URL into scheme (<code>https</code>), host (<code>shop.example.com</code>), path and query. If the domain is on the HSTS preload list, or previously sent a <code>Strict-Transport-Security</code> header, the browser upgrades the request to HTTPS itself and never sends plain HTTP. Then it checks local caches: a service worker might answer offline; the HTTP cache might hold a fresh copy (governed by <code>Cache-Control</code> headers), in which case no network request happens at all. The fastest request is the one you never send.</p>
 
 <h3>2. DNS turns the name into an IP address</h3>
 <p>The browser asks its own DNS cache, then the operating system's, then a <strong>recursive resolver</strong> (your ISP's, or a public one such as 8.8.8.8 or 1.1.1.1). On a cold miss the resolver walks the hierarchy: a <strong>root server</strong> points to the <code>.com</code> <strong>TLD servers</strong>, which point to example.com's <strong>authoritative name servers</strong>, which return the record. Each answer carries a TTL that controls how long it may be cached. A cached lookup costs about 0 ms; a cold one can cost 20–100+ ms.</p>

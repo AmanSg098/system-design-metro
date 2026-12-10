@@ -59,8 +59,8 @@ window.SD_MODULES.push({
 <p><strong>Worked example:</strong> a client in London fetches a 1 MB JSON response from a server in New York, about 75 ms RTT away, over a brand-new HTTPS connection.</p>
 <ul>
 <li>TCP handshake: 1 RTT. TLS 1.3 handshake: 1 RTT. Request and first response bytes: 1 RTT. That is about 225 ms before the first byte arrives.</li>
-<li>Slow start sends roughly 14 KB, then 28, 56, 112 KB and so on per round trip. After 6 round trips the total is about 880 KB, so a 1 MB body needs about 7 round trips, roughly 525 ms, assuming no loss.</li>
-<li>On a warm, reused connection whose window has already grown, the same response takes roughly 1 to 2 RTTs: about 75 to 150 ms. Connection reuse is a 3 to 5x latency win here, which is why CDNs and API gateways keep warm connections to origins.</li>
+<li>Slow start sends roughly 14 KB, then 28, 56, 112 KB and so on per round trip. After 6 round trips the total is about 880 KB, so a 1 MB body needs about 7 round trips of data (the first is the request round trip above), roughly 525 ms. Including the two handshake round trips, that is about 9 RTTs or 675 ms in total, assuming no loss.</li>
+<li>On a warm, reused connection whose window has already grown, the same response takes roughly 1 to 2 RTTs: about 75 to 150 ms. Connection reuse is roughly a 4 to 9x latency win here, which is why CDNs and API gateways keep warm connections to origins.</li>
 </ul>
 </div>
 
@@ -95,7 +95,7 @@ var client = &amp;http.Client{
 <ul>
 <li><strong>Voice and video calls</strong>: a packet of audio that arrives 300 ms late is worthless; better to conceal the gap and move on. WebRTC carries media over RTP on UDP.</li>
 <li><strong>Multiplayer games</strong>: servers send world-state snapshots 20 to 60 times a second; the newest snapshot supersedes a lost one, so retransmitting old state would only add lag.</li>
-<li><strong>DNS</strong>: a query and answer usually fit in single packets; the client simply retries after a timeout, avoiding a handshake that would triple lookup latency.</li>
+<li><strong>DNS</strong>: a query and answer usually fit in single packets; the client simply retries after a timeout, avoiding a handshake that would double lookup latency.</li>
 <li><strong>QUIC</strong> (HTTP/3): builds its own reliability, per-stream ordering, congestion control and TLS 1.3 encryption in user space on top of UDP, which lets it evolve without waiting for operating system kernels and middleboxes to change.</li>
 <li><strong>Telemetry</strong>: StatsD-style metrics are fire-and-forget; losing 0.1 percent of samples is acceptable.</li>
 </ul>
@@ -344,7 +344,7 @@ Vary: Accept-Encoding
 <tr><td>PATCH</td><td>Partial update</td><td>No</td><td>Not guaranteed</td><td>No</td></tr>
 </tbody>
 </table>
-<p>Idempotency is a promise the <em>server</em> must keep: a GET handler that increments a counter, or a DELETE that fails loudly on the second call in a way clients treat as an error, breaks it. POST is the dangerous one; the REST lesson shows how idempotency keys make it safely retryable (and <em>Distributed systems fundamentals</em> covers idempotency in depth).</p>
+<p>Idempotency is a promise the <em>server</em> must keep: a GET handler that increments a counter breaks it. Idempotency is about the effect on server state, not the response: a repeated DELETE may return 404 the second time and is still idempotent, so clients that retry should treat that 404 as success. POST is the dangerous one; the REST lesson shows how idempotency keys make it safely retryable (and <em>Distributed systems fundamentals</em> covers idempotency in depth).</p>
 
 <h3>Status codes worth knowing precisely</h3>
 <table>
@@ -356,7 +356,7 @@ Vary: Accept-Encoding
 <tr><td>5xx</td><td>Server error, may retry with backoff</td><td>500 bug, 502 bad upstream response, 503 overloaded or down, 504 upstream timeout</td></tr>
 </tbody>
 </table>
-<p>The 4xx versus 5xx split is a contract: clients and gateways retry 5xx (and 429 after <code>Retry-After</code>) but not 4xx. Returning 500 for validation errors causes pointless retry storms; returning 200 with an error in the body hides failures from every proxy, dashboard and alert.</p>
+<p>The 4xx versus 5xx split is a contract: clients and gateways may retry 5xx with backoff, but only for idempotent requests (or POSTs protected by an idempotency key), and 429 after <code>Retry-After</code>; they should not retry other 4xx unchanged. Returning 500 for validation errors causes pointless retry storms; returning 200 with an error in the body hides failures from every proxy, dashboard and alert.</p>
 
 <h3>Headers that matter: caching and content negotiation</h3>
 <h4>Cache-Control</h4>
@@ -410,7 +410,7 @@ Vary: Accept-Encoding
 <p>TLS gives confidentiality, integrity and server authentication via certificates. TLS 1.3 sends the client's key share in its first message, so the handshake completes in one RTT on top of TCP's one. Resumed sessions can use <strong>0-RTT</strong> early data, but that data can be replayed by an attacker, so servers should accept it only for idempotent requests. The CPU cost is in the asymmetric key exchange and certificate signature, modest per handshake but significant at tens of thousands of new connections per second, which is another reason to reuse connections and to terminate TLS at load balancers or the CDN edge (see <em>Scaling the web tier</em>) and the reason session resumption exists. Certificate management, mTLS between services and cipher choices belong to the <em>Security</em> module.</p>
 
 <h3>Cookies: state on a stateless protocol</h3>
-<p>HTTP itself is stateless; cookies add state. The server sends <code>Set-Cookie: sid=8f3a...; Path=/; Max-Age=86400; Secure; HttpOnly; SameSite=Lax</code> and the browser returns <code>Cookie: sid=8f3a...</code> on every matching request. The attributes are security controls: <code>Secure</code> (HTTPS only), <code>HttpOnly</code> (invisible to JavaScript, which limits session theft via XSS), <code>SameSite</code> (limits cross-site sending, the main CSRF defence) and <code>Domain</code>/<code>Path</code> scope.</p>
+<p>HTTP itself is stateless; cookies add state. The server sends <code>Set-Cookie: sid=8f3a...; Path=/; Max-Age=86400; Secure; HttpOnly; SameSite=Lax</code> and the browser returns <code>Cookie: sid=8f3a...</code> on every matching request. The attributes are security controls: <code>Secure</code> (HTTPS only), <code>HttpOnly</code> (invisible to JavaScript, which limits session theft via XSS), <code>SameSite</code> (limits cross-site sending, an important CSRF defence, usually alongside anti-CSRF tokens) and <code>Domain</code>/<code>Path</code> scope.</p>
 <p>Design consequences: a cookie either holds a session ID that points to server-side state (often in Redis, which keeps web servers stateless) or a signed token carrying the state itself. Browsers allow about 4 KB per cookie, and every cookie is sent with every request to the domain, including image requests, so cookie bloat costs real upload bandwidth on mobile. Responses that vary by cookie or set cookies are generally not cacheable by shared caches, which is why static assets are served from a cookie-free CDN domain.</p>
 
 <div class="callout tip">
@@ -422,7 +422,7 @@ Vary: Accept-Encoding
 `,
       takeaways: [
         "Safe methods change nothing; idempotent methods can be retried safely; POST is neither, which is why it needs extra care.",
-        "Use status codes as a contract: 4xx means fix the request, 5xx and 429 mean retry with backoff.",
+        "Use status codes as a contract: 4xx means fix the request; 5xx and 429 may be retried with backoff, but 5xx only for idempotent requests.",
         "Cache-Control decides who may cache and for how long; ETags with If-None-Match turn repeat downloads into tiny 304 responses.",
         "HTTP/2 multiplexes streams over one TCP connection with HPACK header compression but still suffers TCP head-of-line blocking.",
         "HTTP/3 runs on QUIC over UDP: per-stream loss recovery, a combined 1-RTT handshake and connection migration.",
@@ -762,7 +762,7 @@ LIMIT 51;
 <p>Clients branch on the stable <code>type</code> or code, never on the human-readable message. Include a request ID that also appears in your logs so support can trace a failure end to end. Do not leak stack traces or SQL.</p>
 
 <h3>Rate-limit headers</h3>
-<p>Tell clients their budget so well-behaved ones can slow down before being cut off: <code>RateLimit-Limit</code>, <code>RateLimit-Remaining</code> and <code>RateLimit-Reset</code> (many APIs, such as GitHub's, use <code>X-RateLimit-*</code> names). When the limit is exceeded, return <strong>429 Too Many Requests</strong> with <code>Retry-After</code>. The algorithms behind the limits are covered in <em>Architecture and resilience patterns</em>.</p>
+<p>Tell clients their budget so well-behaved ones can slow down before being cut off. Many APIs, such as GitHub's, use the de facto <code>X-RateLimit-Limit</code>, <code>X-RateLimit-Remaining</code> and <code>X-RateLimit-Reset</code> headers; an IETF draft (not yet an RFC) proposes standard <code>RateLimit-Policy</code> and <code>RateLimit</code> fields instead. When the limit is exceeded, return <strong>429 Too Many Requests</strong> with <code>Retry-After</code>. The algorithms behind the limits are covered in <em>Architecture and resilience patterns</em>.</p>
 
 <h3>HATEOAS and maturity</h3>
 <p>Strict REST includes HATEOAS (hypermedia as the engine of application state): responses carry links to the actions available next, such as a <code>cancel</code> link that appears only while an order is cancellable. Few public APIs implement it fully, because clients are usually written against documentation rather than discovering links at runtime, but including <code>next</code> links for pagination and links to related resources is cheap and useful.</p>
@@ -955,7 +955,7 @@ query RecentOrders {
 function makeLoaders(db) {
   return {
     customer: new DataLoader(async function (ids) {
-      const rows = await db.query(
+      const { rows } = await db.query(       // node-postgres result
         "SELECT * FROM customers WHERE id = ANY($1)", [ids]);
       const byId = new Map(rows.map(function (r) { return [r.id, r]; }));
       // Results must come back in the same order as the requested ids.
@@ -978,7 +978,7 @@ const resolvers = {
 <ul>
 <li><strong>HTTP caching mostly stops working</strong>: every query is a POST to the same URL with a different body, so CDNs and browser caches cannot key on it. Mitigations: <em>persisted queries</em> (clients send a hash of a pre-registered query, which can be a cacheable GET), normalised client-side caches such as Apollo Client's, and per-field caching in resolvers.</li>
 <li><strong>Expensive queries</strong>: clients can write deeply nested queries (orders, their customers, all of those customers' orders...) that explode server work. Enforce depth limits, query cost analysis and timeouts, and for public APIs allow only persisted queries.</li>
-<li><strong>Observability</strong>: every request hits the same endpoint with status 200, so monitoring must be per operation name and per resolver, and errors live in an <code>errors</code> array in the body.</li>
+<li><strong>Observability</strong>: every request hits the same endpoint, often with status 200 even when some fields failed, so monitoring must be per operation name and per resolver, and errors live in an <code>errors</code> array in the body.</li>
 </ul>
 <p>Large organisations split the schema across teams with <em>federation</em>: each team owns a subgraph, and a gateway composes them into one graph.</p>
 

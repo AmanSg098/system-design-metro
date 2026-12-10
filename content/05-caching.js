@@ -70,7 +70,7 @@ window.SD_MODULES.push({
 </ul>
 <p>Going from 90% to 99% looks like a 9-point improvement but cuts database load by 10x. Think in miss ratio, not hit ratio: the misses are what your backend has to survive. Note also the flip side: if the cache fails and h drops to 0, the database suddenly receives 10,000 QPS, 100 times its normal load. A cache that carries that much load is no longer an optimisation; it is a critical dependency (see cache avalanche in the invalidation lesson).</p>
 </div>
-<p>Averages hide tails. A 99% hit ratio still means 1 in 100 requests pays the full 21 ms; for a page that makes 50 cache lookups, most page views include at least one miss. Track p99 latency, not just the mean.</p>
+<p>Averages hide tails. A 99% hit ratio still means 1 in 100 requests pays the full 21 ms; for a page that makes 50 cache lookups, about 40% of page views include at least one miss (1 − 0.99<sup>50</sup> ≈ 0.39). Track p99 latency, not just the mean.</p>
 
 <h3>What to cache, and what not to</h3>
 <table>
@@ -201,7 +201,7 @@ def update_email(user_id, email):
 <p class="caption">Read-through: the cache, not the app, fetches on a miss.</p>
 
 <h3>Write-through</h3>
-<p>Every write goes to the cache and to the database <strong>synchronously</strong>, usually cache layer first which writes to the database before acknowledging. The cache is always populated and consistent with the database for data written through it, so reads after writes hit.</p>
+<p>Every write goes to the cache and to the database <strong>synchronously</strong>, usually cache layer first which writes to the database before acknowledging. The cache stays populated and, as long as every write goes through it and both writes succeed, in step with the database, so reads after writes hit.</p>
 <pre class="diagram">
  app ──write k=v──▶ cache ──write──▶ db
  app ◀──ack──────── cache ◀──ok───── db
@@ -231,7 +231,7 @@ def update_email(user_id, email):
   <tbody>
     <tr><td>Cache-aside</td><td>Miss costs 3 trips</td><td>DB write plus delete</td><td>Eventual; bounded by TTL and invalidation</td><td>Read/write races, logic in every app</td></tr>
     <tr><td>Read-through</td><td>Cache loads on miss</td><td>N/A (read pattern)</td><td>Same as cache-aside</td><td>Cache coupled to data source</td></tr>
-    <tr><td>Write-through</td><td>Hits after writes</td><td>Higher (cache + DB)</td><td>Strong for data written through it</td><td>Caching unread data, partial failures</td></tr>
+    <tr><td>Write-through</td><td>Hits after writes</td><td>Higher (cache + DB)</td><td>Close to the DB if all writes go through it and both succeed</td><td>Caching unread data, partial failures</td></tr>
     <tr><td>Write-behind</td><td>Hits after writes</td><td>Lowest</td><td>DB lags; cache is source of truth briefly</td><td>Data loss on cache failure</td></tr>
     <tr><td>Write-around</td><td>Miss after write</td><td>DB only</td><td>Good if paired with invalidation</td><td>Cold reads right after writes</td></tr>
     <tr><td>Refresh-ahead</td><td>Hot keys always hit</td><td>N/A (read pattern)</td><td>Bounded by refresh interval</td><td>Wasted refreshes</td></tr>
@@ -292,7 +292,7 @@ def update_email(user_id, email):
 
 <h3>The classic policies</h3>
 <ul>
-  <li><strong>LRU (least recently used):</strong> evict the entry not accessed for the longest time. Exploits temporal locality: what was used recently is likely to be used again. The default almost everywhere. Weakness: a one-off scan of many keys (a batch job, a crawler) flushes the genuinely hot entries.</li>
+  <li><strong>LRU (least recently used):</strong> evict the entry not accessed for the longest time. Exploits temporal locality: what was used recently is likely to be used again. The most common general-purpose choice. Weakness: a one-off scan of many keys (a batch job, a crawler) flushes the genuinely hot entries.</li>
   <li><strong>LFU (least frequently used):</strong> evict the entry with the fewest accesses. Protects long-term popular items from scans. Weaknesses: needs counters, and items that were popular yesterday linger unless counts decay over time.</li>
   <li><strong>FIFO:</strong> evict the oldest inserted entry regardless of use. Trivial and cheap; ignores popularity. Surprisingly, recent research (for example the S3-FIFO work) shows FIFO-based designs with a small probationary queue can match LRU with less overhead.</li>
   <li><strong>Random:</strong> evict a random entry. No metadata at all, and often only a little worse than LRU for skewed workloads. Good when bookkeeping cost matters.</li>
@@ -301,7 +301,7 @@ def update_email(user_id, email):
 <h4>Adaptive policies</h4>
 <ul>
   <li><strong>ARC (Adaptive Replacement Cache):</strong> keeps two LRU lists, for items seen once and items seen at least twice, plus "ghost" lists of recently evicted keys, and adapts the split between recency and frequency to the workload. Used in ZFS.</li>
-  <li><strong>W-TinyLFU:</strong> a small LRU "window" admits new items; a compact frequency sketch (a count-min sketch, see the Data module's probabilistic structures lesson) decides whether a candidate is popular enough to displace a victim in the main area. Scan-resistant and near-optimal on many traces. Used by Caffeine (Java) and Ristretto (Go).</li>
+  <li><strong>W-TinyLFU:</strong> a small LRU "window" admits new items; a compact frequency sketch (a count-min sketch, see the Data module's probabilistic structures lesson) decides whether a candidate is popular enough to displace a victim in the main area. Scan-resistant and near-optimal on many traces. Used by Caffeine (Java); Ristretto (Go) uses a TinyLFU admission filter with sampled LFU eviction.</li>
 </ul>
 
 <table>
@@ -371,11 +371,12 @@ class LRUCache:
 <table>
   <thead><tr><th>Policy</th><th>Candidates</th><th>Evicts</th><th>When to use</th></tr></thead>
   <tbody>
-    <tr><td>noeviction</td><td>None</td><td>Rejects writes with an OOM error</td><td>Redis as a primary store or queue where losing data is unacceptable</td></tr>
+    <tr><td>noeviction (the default)</td><td>None</td><td>Rejects writes with an OOM error</td><td>Redis as a primary store or queue where losing data is unacceptable</td></tr>
     <tr><td>allkeys-lru</td><td>All keys</td><td>Approximate LRU</td><td>Pure cache, the usual choice</td></tr>
     <tr><td>allkeys-lfu</td><td>All keys</td><td>Approximate LFU (with decay)</td><td>Cache with stable hot set and scans</td></tr>
     <tr><td>allkeys-random</td><td>All keys</td><td>Random</td><td>Uniform access patterns</td></tr>
-    <tr><td>volatile-lru / volatile-lfu / volatile-random</td><td>Keys with a TTL</td><td>LRU, LFU or random among them</td><td>Mixed instance: cache keys have TTLs, persistent keys do not</td></tr>
+    <tr><td>allkeys-lrm (Redis 8.6+)</td><td>All keys</td><td>Least recently modified (reads do not refresh)</td><td>Read-heavy data that should age out if not updated</td></tr>
+    <tr><td>volatile-lru / volatile-lfu / volatile-random (and volatile-lrm in Redis 8.6+)</td><td>Keys with a TTL</td><td>LRU, LFU or random among them</td><td>Mixed instance: cache keys have TTLs, persistent keys do not</td></tr>
     <tr><td>volatile-ttl</td><td>Keys with a TTL</td><td>Shortest remaining TTL first</td><td>When TTL reflects value</td></tr>
   </tbody>
 </table>
@@ -491,12 +492,13 @@ def fetch(key, recompute, ttl, beta=1.0):
         value, delta, expiry = entry
         # log(random()) is negative, so this looks "into the future"
         # by an amount scaled by how long the recompute takes (delta)
-        if now - delta * beta * math.log(random.random()) &lt; expiry:
+        # (1 - random()) is in (0, 1], so log() never sees zero
+        if now - delta * beta * math.log(1.0 - random.random()) &lt; expiry:
             return value
     start = time.time()
     value = recompute()
     delta = time.time() - start          # cost of recomputation
-    cache.set(key, (value, delta, now + ttl), ttl)
+    cache.set(key, (value, delta, time.time() + ttl), ttl)
     return value
 </code></pre>
 
@@ -596,12 +598,12 @@ def fetch(key, recompute, ttl, beta=1.0):
     <tr><td>Replication and HA</td><td>None built in; clients handle failures</td><td>Async replicas, Sentinel, Redis Cluster</td></tr>
     <tr><td>Sharding</td><td>Client-side consistent hashing</td><td>Redis Cluster (hash slots) or client-side</td></tr>
     <tr><td>Max value</td><td>1 MB by default (configurable)</td><td>512 MB per string</td></tr>
-    <tr><td>Extras</td><td>Minimal by design</td><td>Lua scripts, transactions, pub/sub, TTL per key, modules</td></tr>
+    <tr><td>Extras</td><td>Minimal by design</td><td>Lua scripts and functions, transactions, pub/sub, per-field TTL on hashes, modules</td></tr>
   </tbody>
 </table>
 <p>Choose Memcached for a pure, very large, simple object cache where multi-threaded vertical scaling and predictable slab-allocated memory matter (Facebook's famous deployment). Choose Redis when you need data structures, persistence, replication or any of the extras, which is most of the time.</p>
 <div class="callout info">
-<p><strong>Real world:</strong> in 2024 Redis changed its licence from BSD to source-available terms, and the Linux Foundation launched <strong>Valkey</strong>, a BSD-licensed fork that major clouds adopted; Redis 8 later added an AGPL option. The commands and concepts in this lesson apply to both.</p>
+<p><strong>Real world:</strong> in 2024 Redis changed its licence from BSD to source-available terms, and the Linux Foundation launched <strong>Valkey</strong>, a BSD-licensed fork that major clouds adopted; Redis 8 later added an AGPL option. The core commands and concepts in this lesson apply to both, though newer features increasingly differ between them.</p>
 </div>
 
 <h3>Data structures and what they are for</h3>
@@ -634,7 +636,7 @@ ZREMRANGEBYSCORE ratelimit:7 0 1765400000   # sliding window trim
 XADD orders * id 9 total 4999
 XREADGROUP GROUP billing w1 COUNT 10 STREAMS orders &gt;
 
-# HYPERLOGLOG: approximate distinct counts in 12 KB
+# HYPERLOGLOG: approximate distinct counts in at most 12 KB
 PFADD uv:2026-12-10 user7 user9
 PFCOUNT uv:2026-12-10
 
@@ -651,7 +653,7 @@ GEOSEARCH drivers FROMLONLAT -0.12 51.50 BYRADIUS 2 km ASC COUNT 10
     <tr><td>Set</td><td>Tags, likes, unique visitors (exact), mutual friends</td><td>Set algebra on the server</td></tr>
     <tr><td>Sorted set</td><td>Leaderboards, sliding-window rate limits, delayed jobs</td><td>O(log N) insert and rank (skip list)</td></tr>
     <tr><td>Stream</td><td>Event log, lightweight message queue with acks</td><td>Consumer groups like a mini Kafka</td></tr>
-    <tr><td>HyperLogLog</td><td>Approximate unique counts (about 0.81% standard error)</td><td>Fixed 12 KB per counter</td></tr>
+    <tr><td>HyperLogLog</td><td>Approximate unique counts (about 0.81% standard error)</td><td>At most 12 KB per counter (sparse encoding when small)</td></tr>
     <tr><td>Geo</td><td>Nearby drivers, stores</td><td>A sorted set with geohash scores</td></tr>
   </tbody>
 </table>
@@ -670,7 +672,7 @@ GEOSEARCH drivers FROMLONLAT -0.12 51.50 BYRADIUS 2 km ASC COUNT 10
 <h3>Redis Cluster and hash slots</h3>
 <p>Redis Cluster shards data across several primaries, each with replicas. The keyspace is divided into <strong>16,384 hash slots</strong>: <code>slot = CRC16(key) mod 16384</code>, and each primary owns a range of slots.</p>
 <pre class="diagram">
-  key "user:42" → CRC16 mod 16384 = slot 5474
+  key "user:42" → CRC16 mod 16384 = slot 15880
 
   ┌────────────────┐ ┌────────────────┐ ┌────────────────┐
   │ primary A      │ │ primary B      │ │ primary C      │
@@ -678,16 +680,16 @@ GEOSEARCH drivers FROMLONLAT -0.12 51.50 BYRADIUS 2 km ASC COUNT 10
   │                │ │       10922    │ │       16383    │
   │  replica A'    │ │  replica B'    │ │  replica C'    │
   └────────────────┘ └────────────────┘ └────────────────┘
-        client sends to B; a wrong node replies MOVED
+        client sends to C; a wrong node replies MOVED
 </pre>
 <p class="caption">Slots, not keys, are assigned to nodes; resharding moves slots between primaries.</p>
 <ul>
   <li>Clients cache the slot map and send each command straight to the owner; a node that does not own a slot answers <code>MOVED</code> (or <code>ASK</code> during migration) and the client updates its map.</li>
-  <li>Adding a node means migrating some slots to it, online, key by key.</li>
+  <li>Adding a node means migrating some slots to it, online. Classic migration moves keys one by one; Valkey 9.0 and Redis 8.4+ add atomic slot migration, which hands over a whole slot at once.</li>
   <li>Multi-key commands and transactions work only when all keys are in one slot. <strong>Hash tags</strong> force this: only the part inside braces is hashed, so <code>{user:42}:cart</code> and <code>{user:42}:profile</code> share a slot. Overusing one tag recreates a hot shard.</li>
   <li>Nodes detect failures by gossip and promote replicas automatically, without Sentinel.</li>
 </ul>
-<p>Hash slots are a fixed-partition scheme: a level of indirection between keys and nodes. Memcached clients instead use consistent hashing (the ketama algorithm) directly on node names. Both minimise data movement when nodes change; the trade-offs are discussed in the Databases module's consistent hashing lesson.</p>
+<p>Hash slots are a fixed-partition scheme: a level of indirection between keys and nodes. Memcached clients instead typically use consistent hashing (commonly the ketama algorithm) directly on node names. Both minimise data movement when nodes change; the trade-offs are discussed in the Databases module's consistent hashing lesson.</p>
 
 <h3>Memory sizing</h3>
 <p>Redis memory is more than the sum of your values. Each key carries overhead for the key's internal object, dictionary entry, expiry metadata and allocator rounding, commonly several tens of bytes up to around 100 bytes for small keys. Use <code>MEMORY USAGE key</code> on real samples rather than guessing.</p>

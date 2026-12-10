@@ -27,7 +27,7 @@ window.SD_MODULES.push({
 <h3>The NoSQL families at a glance</h3>
 <p>"NoSQL" is not one thing. It is an umbrella for stores that gave up some relational features (usually joins, sometimes multi-row transactions, sometimes the fixed schema) to optimize for a particular access pattern or for easy horizontal scaling. The lesson <em>NoSQL database types</em> goes deep on each; here is the one-line version.</p>
 <ul>
-<li><strong>Key-value</strong> (Redis, DynamoDB, Riak): a giant distributed hash map. <code>GET key</code>, <code>PUT key value</code>. Extremely fast and simple; you cannot query by anything except the key.</li>
+<li><strong>Key-value</strong> (Redis, DynamoDB, Riak): a giant distributed hash map. <code>GET key</code>, <code>PUT key value</code>. Extremely fast and simple; in the pure model you can look data up only by its key (DynamoDB adds sort-key ranges and secondary indexes, Redis adds rich value types, but there are no ad-hoc queries by value).</li>
 <li><strong>Document</strong> (MongoDB, Couchbase, Firestore): values are JSON-like documents with nested fields and arrays. Good when an entity is naturally a self-contained tree (an order with its line items) and read as a whole.</li>
 <li><strong>Wide-column</strong> (Cassandra, HBase, Bigtable, ScyllaDB): rows grouped by a partition key and sorted by a clustering key inside each partition. Built for massive write throughput and queries like "the latest 50 events for device X".</li>
 <li><strong>Graph</strong> (Neo4j, Amazon Neptune): nodes and edges as first-class citizens, optimized for multi-hop traversals ("friends of friends who like jazz").</li>
@@ -362,11 +362,11 @@ CREATE INDEX follows_by_followee ON follows (followee_id, follower_id);</code></
 <tbody>
 <tr><td>Read uncommitted</td><td>Possible</td><td>Possible</td><td>Possible</td><td>Possible</td></tr>
 <tr><td>Read committed (PostgreSQL, Oracle, SQL Server default)</td><td>Prevented</td><td>Possible</td><td>Possible</td><td>Possible</td></tr>
-<tr><td>Repeatable read / snapshot (MySQL InnoDB default)</td><td>Prevented</td><td>Prevented</td><td>Mostly prevented in practice</td><td>Lost update: PostgreSQL aborts, InnoDB allows; write skew possible</td></tr>
+<tr><td>Repeatable read / snapshot (MySQL InnoDB default)</td><td>Prevented</td><td>Prevented</td><td>PostgreSQL: prevented (snapshot). InnoDB: prevented for plain reads (snapshot) and locking reads (next-key locks), but can appear when the two are mixed</td><td>Lost update: PostgreSQL aborts, InnoDB allows; write skew possible in both</td></tr>
 <tr><td>Serializable</td><td>Prevented</td><td>Prevented</td><td>Prevented</td><td>Prevented</td></tr>
 </tbody>
 </table>
-<p>The SQL standard defines levels by the first three anomalies only, and vendors implement them differently. PostgreSQL's "repeatable read" is <strong>snapshot isolation</strong>: each transaction reads from a consistent snapshot taken at its start. Always check your database's documentation rather than trusting the level's name.</p>
+<p>The SQL standard defines levels by the first three anomalies only, and vendors implement them differently. PostgreSQL's "repeatable read" is <strong>snapshot isolation</strong>: each transaction reads from a consistent snapshot taken at its first statement, so it sees no phantoms and aborts on concurrent updates to the same row, yet it still allows write skew; PostgreSQL's SERIALIZABLE adds SSI (below) on top to catch that. MySQL InnoDB's repeatable read also gives plain SELECTs a snapshot, but <code>UPDATE</code>, <code>DELETE</code> and locking reads (<code>FOR UPDATE</code>) act on the latest committed rows, which is why InnoDB does not detect lost updates. PostgreSQL also has no true read uncommitted: requesting it gives read committed. Always check your database's documentation rather than trusting the level's name.</p>
 
 <h3>MVCC: how snapshots work without read locks</h3>
 <p><strong>Multi-version concurrency control</strong> keeps several versions of each row. In PostgreSQL every row version carries <code>xmin</code> (the transaction that created it) and <code>xmax</code> (the one that deleted or replaced it). An update writes a new version instead of overwriting. A transaction's snapshot records which transaction ids were committed when it started, and it sees only versions created by those. The big win: <strong>readers never block writers and writers never block readers</strong>. A long analytics query does not freeze checkout. The costs: old versions must be garbage-collected (PostgreSQL <code>VACUUM</code>, InnoDB purge of the undo log), and a transaction left open for hours prevents cleanup and bloats tables.</p>
@@ -415,7 +415,7 @@ SET TRANSACTION ISOLATION LEVEL SERIALIZABLE;
 </ul>
 
 <div class="callout example">
-<p><strong>Worked example:</strong> a ticketing service sells the last 3 seats at a launch with about 5,000 buy attempts per second. With read committed and "SELECT remaining; if remaining &gt; 0 then UPDATE", oversells are near certain. The fix used by many teams is the atomic conditional update <code>UPDATE events SET remaining = remaining - 1 WHERE id = ? AND remaining &gt; 0</code>, checking the affected-row count. It holds a row lock only briefly, so even one hot row sustains thousands of updates per second; queuing and seat holds are covered in the ticket-booking case study.</p>
+<p><strong>Worked example:</strong> a ticketing service sells the last 3 seats at a launch with about 5,000 buy attempts per second. With read committed and "SELECT remaining; if remaining &gt; 0 then UPDATE", oversells are near certain. The fix used by many teams is the atomic conditional update <code>UPDATE events SET remaining = remaining - 1 WHERE id = ? AND remaining &gt; 0</code>, checking the affected-row count. It holds the row lock only from the update until commit, so one hot row can sustain roughly hundreds to a few thousand updates per second, bounded mainly by commit (log flush) latency; queuing and seat holds are covered in the ticket-booking case study.</p>
 </div>
 
 <h3>BASE: the other end of the spectrum</h3>
@@ -517,7 +517,7 @@ SET TRANSACTION ISOLATION LEVEL SERIALIZABLE;
 <tr><td>country = 'IN'</td><td>Yes, prefix (country)</td></tr>
 <tr><td>country = 'IN' AND city = 'Pune'</td><td>Yes, prefix (country, city)</td></tr>
 <tr><td>country = 'IN' AND city = 'Pune' AND created_at &gt; '2026-12-01'</td><td>Yes, all three; range on the last column</td></tr>
-<tr><td>city = 'Pune'</td><td>No efficient seek: the leading column is missing</td></tr>
+<tr><td>city = 'Pune'</td><td>No direct seek: the leading column is missing (MySQL 8.0.13+, PostgreSQL 18+ and Oracle can sometimes "skip scan" if country has few distinct values)</td></tr>
 <tr><td>country = 'IN' AND created_at &gt; '2026-12-01'</td><td>Seeks on country only; created_at filtered inside that range</td></tr>
 </tbody>
 </table>
@@ -528,9 +528,10 @@ SET TRANSACTION ISOLATION LEVEL SERIALIZABLE;
 <pre><code data-lang="sql">-- Serves: SELECT id, total FROM orders
 --         WHERE customer_id = ? ORDER BY created_at DESC LIMIT 20;
 CREATE INDEX orders_cust_time ON orders (customer_id, created_at DESC)
-  INCLUDE (total);
--- (id is the primary key; in InnoDB it is implicitly in every secondary index,
---  in PostgreSQL add it to INCLUDE as well for a true index-only scan)</code></pre>
+  INCLUDE (id, total);
+-- (id is the primary key; InnoDB puts it in every secondary index implicitly,
+--  PostgreSQL does not, so it is listed in INCLUDE. PostgreSQL index-only
+--  scans also need VACUUM to have marked the heap pages all-visible)</code></pre>
 
 <h3>Beyond B-trees</h3>
 <table>
@@ -546,7 +547,7 @@ CREATE INDEX orders_cust_time ON orders (customer_id, created_at DESC)
 </table>
 
 <h3>Indexes are not free</h3>
-<p>Every index is a separate structure updated on every insert, on every delete, and on every update that touches an indexed column. A table with a primary key and five secondary indexes performs six B-tree modifications per insert, each possibly a random page write plus WAL. Indexes also consume memory competing with hot data in the buffer cache. Write-heavy tables (events, logs) should carry few indexes; read-heavy tables can afford more. Periodically remove unused indexes (PostgreSQL's <code>pg_stat_user_indexes</code> shows scan counts).</p>
+<p>Every index is a separate structure updated on every insert, on every delete, and on every update that touches an indexed column (in PostgreSQL, on every update that cannot be done as a heap-only "HOT" update, even if no indexed column changed). A table with a primary key and five secondary indexes performs six B-tree modifications per insert, each possibly a random page write plus WAL. Indexes also consume memory competing with hot data in the buffer cache. Write-heavy tables (events, logs) should carry few indexes; read-heavy tables can afford more. Periodically remove unused indexes (PostgreSQL's <code>pg_stat_user_indexes</code> shows scan counts).</p>
 <p><strong>Selectivity</strong> matters too: an index on a boolean <code>is_active</code> where 95% of rows are true is nearly useless, because reading 95% of the table via random index lookups is slower than one sequential scan. The planner knows this from column statistics and will ignore such an index.</p>
 
 <h3>Reading a query plan</h3>
@@ -634,7 +635,7 @@ SELECT id, total FROM orders
 <p>Why can Cassandra absorb hundreds of thousands of writes per second per cluster on commodity disks while a single PostgreSQL node starts to struggle at a fraction of that write rate, yet PostgreSQL answers a point read or a range query with fewer disk reads? The answer is the <strong>storage engine</strong>: the component that decides how bytes are laid out on disk and in memory. There are two dominant families, <strong>page-oriented B-trees</strong> that update data in place and <strong>log-structured merge trees (LSM-trees)</strong> that only ever append. Knowing their mechanics lets you predict a database's behaviour under your workload instead of trusting benchmarks.</p>
 
 <h3>The write-ahead log: durability first</h3>
-<p>Both families start with the same idea. Before changing any data structure, the database appends a description of the change to a sequential <strong>write-ahead log (WAL)</strong> and flushes it to stable storage with <code>fsync</code>. Only then is the commit acknowledged. If the process crashes, recovery replays the log to redo committed changes (and undo uncommitted ones), so the main data files can be updated lazily in the background.</p>
+<p>Both families start with the same idea. Before changing any data structure, the database appends a description of the change to a sequential <strong>write-ahead log (WAL)</strong> and flushes it to stable storage with <code>fsync</code>. Only then is the commit acknowledged. If the process crashes, recovery replays the log to redo committed changes (engines with an undo log, such as InnoDB, also roll back uncommitted ones; PostgreSQL's MVCC simply leaves them invisible), so the main data files can be updated lazily in the background.</p>
 <ul>
 <li>Sequential appends are much cheaper than random writes, so the WAL is the fast path that makes a commit durable.</li>
 <li><strong>Group commit</strong> batches many transactions' log records into one <code>fsync</code>, which is how a database sustains thousands of commits per second even though each flush costs from tens of microseconds to milliseconds depending on the device.</li>
@@ -646,7 +647,7 @@ SELECT id, total FROM orders
 <p>A B-tree engine (see <em>Indexing</em> for the structure) keeps fixed-size pages in a <strong>buffer pool</strong> in memory. A write modifies the page in memory, appends to the WAL, and the dirty page is written back to its fixed location on disk later, at a <strong>checkpoint</strong>. Reads find a key by descending 3 to 4 levels, usually hitting cached upper levels.</p>
 <ul>
 <li><strong>Strengths</strong>: each key lives in exactly one place, so reads are predictable and range scans are efficient; mature locking and transactions fit naturally.</li>
-<li><strong>Weaknesses</strong>: changing a 100-byte row eventually rewrites a whole 8 or 16 KB page, plus the WAL record; to protect against torn pages PostgreSQL logs full page images after each checkpoint and InnoDB uses a doublewrite buffer. Random inserts cause page splits and fragmentation.</li>
+<li><strong>Weaknesses</strong>: changing a 100-byte row eventually rewrites a whole 8 or 16 KB page, plus the WAL record; to protect against torn pages PostgreSQL logs a full page image the first time each page is modified after a checkpoint and InnoDB uses a doublewrite buffer. Random inserts cause page splits and fragmentation.</li>
 </ul>
 
 <h3>LSM-trees: never update in place</h3>
@@ -674,7 +675,7 @@ SELECT id, total FROM orders
 </ol>
 <h4>Compaction strategies</h4>
 <ul>
-<li><strong>Size-tiered</strong> (Cassandra's default): merge several similarly sized SSTables into one bigger one. Low write amplification, but a key may exist in many files (worse reads) and a merge temporarily needs extra disk, up to about double.</li>
+<li><strong>Size-tiered</strong> (Cassandra's long-standing default; Cassandra 5.0 added the Unified Compaction Strategy, now recommended for most new tables): merge several similarly sized SSTables into one bigger one. Low write amplification, but a key may exist in many files (worse reads) and a merge temporarily needs extra disk, up to about double.</li>
 <li><strong>Leveled</strong> (LevelDB, RocksDB): each level is about 10 times larger than the previous and its files have non-overlapping key ranges, so a read checks at most one file per level. Better reads and space usage, but more rewriting per byte written.</li>
 </ul>
 <h4>Bloom filters make LSM reads cheap</h4>
@@ -821,7 +822,7 @@ class ToyLSM:
 <tr><td>Semi-synchronous</td><td>At least one follower has received it</td><td>Survives loss of the leader alone</td><td>One extra round trip to the fastest follower</td></tr>
 </tbody>
 </table>
-<p>Fully synchronous replication to every follower is rare because any follower outage stops writes. Common production setups are semi-synchronous: MySQL's semi-sync plugin, or PostgreSQL with <code>synchronous_standby_names = 'ANY 1 (s1, s2)'</code>, so a commit waits for whichever standby answers first. Cross-region followers are typically async, since a synchronous round trip of 70 to 150 ms would be added to every write.</p>
+<p>Fully synchronous replication to every follower is rare because any follower outage stops writes. Common production setups are semi-synchronous: MySQL's semi-sync plugin, or PostgreSQL with <code>synchronous_standby_names = 'ANY 1 (s1, s2)'</code>, so a commit waits for whichever standby answers first. Note that MySQL semi-sync silently falls back to asynchronous if no replica acknowledges within a timeout (10 seconds by default), so it is not a strict zero-loss guarantee unless you monitor or disable that fallback; PostgreSQL instead blocks commits until a standby answers. Cross-region followers are typically async, since a synchronous round trip of 70 to 150 ms would be added to every write.</p>
 
 <h3>Replication lag and the anomalies it causes</h3>
 <p>Async followers are usually milliseconds behind, but under heavy write load, long-running queries on the replica or network trouble, lag can grow to seconds or minutes. Reading from a lagging follower produces anomalies that users notice:</p>
@@ -1008,7 +1009,7 @@ class ToyLSM:
 <p>Prefer automated movement with a human approval step: fully automatic rebalancing triggered by a node that is merely slow can move terabytes at the worst moment.</p>
 
 <h3>Request routing and cross-shard queries</h3>
-<p>Something must know which shard holds a key: the client library (Cassandra drivers are token-aware), a routing tier (MongoDB <code>mongos</code>, Vitess <code>vtgate</code>), or any node that forwards the request. The mapping itself usually lives in a consensus store such as ZooKeeper or etcd.</p>
+<p>Something must know which shard holds a key: the client library (Cassandra drivers are token-aware), a routing tier (MongoDB <code>mongos</code>, Vitess <code>vtgate</code>), or any node that forwards the request. The mapping itself often lives in a consensus-backed store (ZooKeeper or etcd for HBase and Vitess, a config-server replica set for MongoDB); Cassandra instead spreads token ownership by gossip.</p>
 <p>Queries that do not include the shard key become scatter-gather, and joins across shards become application-side work. Strategies, best first:</p>
 <ul>
 <li><strong>Co-locate</strong> related data under the same shard key: shard every table of a SaaS app by <code>tenant_id</code> so each tenant's joins and transactions are single-shard.</li>
@@ -1092,7 +1093,7 @@ def host_for(object_id):
 <p>You have a cache cluster of 4 nodes holding 100 million keys, and you place each key with <code>node = hash(key) % 4</code>. Traffic grows and you add a fifth node. Suddenly the cache hit rate collapses, the database behind it is hammered with misses, and the site slows to a crawl. Nothing broke; you simply changed N. <strong>Consistent hashing</strong> is the technique that lets a distributed cache or database add and remove nodes while moving only a small, fair share of keys. It is one of the most frequently referenced ideas in system design interviews and underpins Dynamo, Cassandra, Riak, many cache client libraries and load balancers.</p>
 
 <h3>The modulo-N problem, with numbers</h3>
-<p>With <code>hash(key) % N</code>, a key stays on the same node after going from N to N+1 only if <code>h % N == h % (N+1)</code>. For 4 → 5 nodes, look at h from 0 to 19 (the pattern repeats every 20): only h = 0, 1, 2, 3 satisfy it. That is 4 of 20, so <strong>80% of keys move</strong>. In general about N/(N+1) of keys move: 91% when going from 10 to 11 nodes, 99% from 100 to 101. For the cache above that means 80 million misses at once. For a database, it means copying 80% of the data across the network to add 20% capacity.</p>
+<p>With <code>hash(key) % N</code>, a key stays on the same node after going from N to N+1 only if <code>h % N == h % (N+1)</code>. For 4 → 5 nodes, look at h from 0 to 19 (the pattern repeats every 20): only h = 0, 1, 2, 3 satisfy it. That is 4 of 20, so <strong>80% of keys move</strong>. In general about N/(N+1) of keys move: 91% when going from 10 to 11 nodes, 99% from 100 to 101. For the cache above that means 80 million misses at once. For a database, it means copying 80% of the data across the network to add 25% more capacity.</p>
 <p>What we want instead: when a node joins, only about 1/(N+1) of keys should move, all of them <em>onto</em> the new node; when a node leaves, only its keys should move.</p>
 
 <h3>The hash ring</h3>
@@ -1116,7 +1117,7 @@ def host_for(object_id):
 <h3>Virtual nodes fix uneven arcs</h3>
 <p>With only a few nodes at random positions, arcs are very unequal; one node might own 40% of the ring while another owns 10%. And when a node fails, its entire load lands on a single neighbour, which may then fail too. <strong>Virtual nodes</strong> (vnodes) solve both: each physical node is hashed to many positions, for example <code>"nodeA#0"</code> to <code>"nodeA#199"</code>.</p>
 <ul>
-<li><strong>Balance</strong>: with V points per node, each node's share is the sum of many small arcs, so imbalance shrinks roughly as 1/sqrt(V). With a hundred or more vnodes per node, shares are typically within about 10% of fair.</li>
+<li><strong>Balance</strong>: with V points per node, each node's share is the sum of many small arcs, so imbalance shrinks roughly as 1/sqrt(V). With random placement and 100 vnodes per node, the standard deviation of a node's share is about 10% of the fair share; with 1,000 vnodes it is about 3%.</li>
 <li><strong>Spread recovery load</strong>: a failed node's many small arcs are inherited by many different nodes, so no single node is overwhelmed.</li>
 <li><strong>Heterogeneous hardware</strong>: a machine with twice the capacity gets twice the vnodes.</li>
 </ul>
@@ -1152,7 +1153,7 @@ class HashRing:
 
     def get(self, key):
         # first vnode clockwise from the key; wrap around past the end
-        i = bisect.bisect(self.positions, h(key)) % len(self.positions)
+        i = bisect.bisect_left(self.positions, h(key)) % len(self.positions)
         return self.owner[self.positions[i]]
 
 ring = HashRing()
@@ -1197,7 +1198,7 @@ print(moved / len(keys))   # roughly 0.15-0.25 (ideal 1/5); hash % N: 0.8</code>
 <p><strong>Interview tip:</strong> when you introduce consistent hashing, mention virtual nodes in the same breath, and quantify: "adding a node to 10 moves about 9% of keys instead of 91%." Also note that it balances <em>keys</em>, not <em>traffic</em>: a single hot key still lands on one node and needs caching or key splitting.</p>
 </div>
 <div class="callout warn">
-<p><strong>Pitfall:</strong> using a language's built-in hash function for placement. Python and Java string hashes may differ across processes, versions or platforms (Python salts them per process), so two clients disagree about where a key lives. Use a stable hash such as MD5, MurmurHash3 or xxHash.</p>
+<p><strong>Pitfall:</strong> using a language's built-in hash function for placement. Python salts its string hashes per process, and identity-based hashes such as Java's default <code>Object.hashCode</code> differ between runs, so two clients disagree about where a key lives. Use a stable hash such as MD5, MurmurHash3 or xxHash.</p>
 </div>
 `,
       takeaways: [
@@ -1266,12 +1267,12 @@ db.orders.insertOne({
            { sku: "HDMI-2", qty: 2, price: 9 } ],
   shipTo: { city: "Pune", zip: "411001" }
 });
-db.orders.createIndex({ customerId: 1, status: 1 });
+db.orders.createIndex({ customerId: 1, status: 1, _id: -1 });  // equality, then sort
 db.orders.find({ customerId: "c_42", status: "paid" }).sort({ _id: -1 });</code></pre>
-<p><strong>Strengths</strong>: natural mapping to objects, locality (one read fetches the aggregate), flexible schema, built-in sharding and replica sets, and multi-document ACID transactions since version 4.0. <strong>Weaknesses</strong>: joins (<code>$lookup</code>) are limited and slow at scale, many-to-many data gets awkward, and the 16 MB document cap punishes unbounded arrays.</p>
+<p><strong>Strengths</strong>: natural mapping to objects, locality (one read fetches the aggregate), flexible schema, built-in sharding and replica sets, and multi-document ACID transactions since version 4.0 (4.2 for sharded clusters). <strong>Weaknesses</strong>: joins (<code>$lookup</code>) are limited and slow at scale, many-to-many data gets awkward, and the 16 MB document cap punishes unbounded arrays.</p>
 
 <h3>Wide-column stores: Cassandra, HBase, Bigtable</h3>
-<p>Wide-column stores organize data as <strong>partitions</strong> of rows. The <strong>partition key</strong> is hashed to choose the nodes; within a partition, rows are kept sorted by the <strong>clustering key</strong>. A query names one partition and reads a contiguous slice of it, which is a sequential read on an LSM-based engine (see <em>Storage engines</em>).</p>
+<p>Wide-column stores organize data as <strong>partitions</strong> of rows. The <strong>partition key</strong> is hashed to choose the nodes; within a partition, rows are kept sorted by the <strong>clustering key</strong>. A query names one partition and reads a contiguous slice of it, which within each SSTable of the LSM-based engine is a sequential read (see <em>Storage engines</em>).</p>
 <pre><code data-lang="sql">-- Cassandra CQL: chat messages, newest first per channel
 CREATE TABLE messages (
   channel_id  bigint,
@@ -1299,7 +1300,7 @@ SELECT * FROM messages
 <p class="caption">The compound partition key spreads data; the clustering key orders rows inside each partition.</p>
 <p><strong>Strengths</strong>: very high write throughput, linear horizontal scaling, multi-datacenter replication, tunable consistency per query (Cassandra <code>ONE</code>, <code>QUORUM</code>, <code>ALL</code>). <strong>Weaknesses</strong>: you need one table per query pattern, no joins, limited secondary indexes, tombstone and large-partition problems. HBase (on HDFS) and Bigtable use range partitioning and give strongly consistent single-row operations; Cassandra and ScyllaDB are leaderless and eventually consistent by default.</p>
 <div class="callout example">
-<p><strong>Real world:</strong> Discord stores its messages with essentially this schema. It moved from MongoDB to Cassandra in 2017 when messages reached billions, then in the early 2020s migrated trillions of messages to ScyllaDB, a Cassandra-compatible engine written in C++, citing more predictable latency. The time bucket in the partition key exists to stop busy channels creating unbounded partitions.</p>
+<p><strong>Real world:</strong> Discord stores its messages with essentially this schema. It moved from MongoDB to Cassandra around the end of 2015 (described in a 2017 blog post), then in 2022 migrated trillions of messages to ScyllaDB, a Cassandra-compatible engine written in C++, citing more predictable latency. The time bucket in the partition key exists to stop busy channels creating unbounded partitions.</p>
 </div>
 
 <h3>Graph databases: Neo4j</h3>
@@ -1396,7 +1397,7 @@ ORDER BY mutual DESC LIMIT 10;</code></pre>
 <tr><td>Object (S3, GCS, Azure Blob)</td><td>Bucket + key → immutable object with metadata; HTTP PUT/GET/DELETE</td><td>Near-unlimited scale, high durability, cheap, CDN-friendly</td><td>Media, backups, data lakes, static sites, logs</td></tr>
 </tbody>
 </table>
-<p>Object storage trades features for scale. You cannot modify byte 500 of an object in place; you replace the whole object (or use multipart tricks). There are no real directories: <code>photos/2026/12/a.jpg</code> is one key, and "folders" are just a listing by prefix. First-byte latency is typically tens of milliseconds rather than microseconds, but aggregate throughput is enormous because many requests run in parallel. Since December 2020, S3 provides strong read-after-write consistency for all operations.</p>
+<p>Object storage trades features for scale. You cannot modify byte 500 of an object in place; you replace the whole object (or use multipart tricks). There are no real directories: <code>photos/2026/12/a.jpg</code> is one key, and "folders" are just a listing by prefix. First-byte latency is typically tens of milliseconds rather than microseconds, but aggregate throughput is enormous because many requests run in parallel. Since December 2020, S3 provides strong read-after-write consistency for object PUTs (new and overwrite), DELETEs and LIST operations; bucket configuration changes remain eventually consistent.</p>
 
 <h3>Inside an S3-like object store</h3>
 <pre class="diagram">
@@ -1439,7 +1440,7 @@ ORDER BY mutual DESC LIMIT 10;</code></pre>
 <p>The costs of erasure coding: CPU for encoding, and reads or repairs that must contact k nodes instead of 1; a degraded read reconstructs data on the fly. Many systems therefore replicate small or hot objects and erasure-code large or cold ones.</p>
 
 <h3>Multipart upload</h3>
-<p>Uploading a 20 GB video as one HTTP request is fragile: one network blip near the end and you start over. <strong>Multipart upload</strong> splits it into parts: initiate (get an upload id), upload parts in parallel with retries per part, then complete with the list of part numbers and their ETags, which atomically assembles the object. In S3 parts are 5 MB to 5 GB (the last may be smaller), there can be up to 10,000 parts, and an object can be up to 5 TB. With 100 MB parts, a 20 GB file is 200 parts, and 8 parallel streams typically saturate a good connection. Add a lifecycle rule to abort incomplete uploads after a few days, because orphaned parts are billed.</p>
+<p>Uploading a 20 GB video as one HTTP request is fragile: one network blip near the end and you start over. <strong>Multipart upload</strong> splits it into parts: initiate (get an upload id), upload parts in parallel with retries per part, then complete with the list of part numbers and their ETags, which atomically assembles the object. In S3 parts are 5 MiB to 5 GiB (the last may be smaller), there can be up to 10,000 parts, and an object can be up to about 50 TB (48.8 TiB; raised from 5 TB in December 2025). A single PUT without multipart is limited to 5 GB. With 100 MB parts, a 20 GB file is 200 parts, and 8 parallel streams typically saturate a good connection. Add a lifecycle rule to abort incomplete uploads after a few days, because orphaned parts are billed.</p>
 
 <h3>Presigned URLs: keep bytes off your servers</h3>
 <p>Proxying uploads through application servers wastes their bandwidth and memory. Instead, the app server authorizes the request and hands the client a <strong>presigned URL</strong>: a URL that embeds the bucket, key, allowed operation, expiry and a signature computed with the server's credentials. The client uploads directly to the object store.</p>

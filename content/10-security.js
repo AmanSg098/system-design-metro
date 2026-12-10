@@ -65,7 +65,7 @@ def verify(token: str, jwks_client) -&gt; dict:
 <p>Short-lived tokens limit damage but would force constant re-login. The fix is a pair: a short-lived <strong>access token</strong> (minutes) sent to APIs, and a long-lived <strong>refresh token</strong> (days to months) sent only to the authorization server to get new access tokens. The refresh token is a stateful credential the server can revoke, so logout and "sign out of all devices" work within one access-token lifetime. Use <strong>refresh token rotation</strong>: each use returns a new refresh token and invalidates the old one; if an old one is ever presented again, assume theft and revoke the whole family.</p>
 
 <h3>OAuth 2.0 authorization code flow with PKCE</h3>
-<p><strong>OAuth 2.0</strong> is a <em>delegation</em> protocol: it lets a user grant an application limited access (scopes) to their resources on another service without sharing their password. The roles are the resource owner (user), the client (the app), the authorization server (issues tokens) and the resource server (the API). For browser and mobile apps the recommended flow is the <strong>authorization code flow with PKCE</strong> (Proof Key for Code Exchange). The older implicit flow, which returned tokens in the URL, is deprecated.</p>
+<p><strong>OAuth 2.0</strong> is a <em>delegation</em> protocol: it lets a user grant an application limited access (scopes) to their resources on another service without sharing their password. The roles are the resource owner (user), the client (the app), the authorization server (issues tokens) and the resource server (the API). The recommended flow is the <strong>authorization code flow with PKCE</strong> (Proof Key for Code Exchange): the OAuth 2.0 Security Best Current Practice (RFC 9700, 2025) requires PKCE for public clients such as browser and mobile apps and recommends it for confidential server-side clients too, and the OAuth 2.1 draft makes it the default for all clients. The older implicit flow, which returned tokens in the URL, and the resource owner password grant are deprecated and dropped from OAuth 2.1.</p>
 <pre class="diagram">
  User/Browser       Client app            Auth server        API
       │                 │                      │              │
@@ -127,7 +127,7 @@ group:finance#member@user:bob
         "Authentication proves identity (401 when missing) and authorization decides permission per action and resource (403 when denied).",
         "Server-side sessions revoke instantly but need a lookup; signed JWTs verify locally but stay valid until expiry, so keep them short-lived.",
         "Pin the JWT algorithm and validate signature, exp, iss and aud; JWT payloads are readable, so never put secrets in them.",
-        "Use short access tokens with rotating, revocable refresh tokens, and the authorization code flow with PKCE for browser and mobile apps.",
+        "Use short access tokens with rotating, revocable refresh tokens, and the authorization code flow with PKCE for all clients (mandatory for browser and mobile apps); the implicit flow is deprecated.",
         "OIDC adds an ID token for identity on top of OAuth delegation; SAML remains common for enterprise SSO.",
         "RBAC suits simple role structures, ABAC adds attribute policies, and ReBAC (Zanzibar) models sharing graphs."
       ],
@@ -143,7 +143,7 @@ group:finance#member@user:bob
       ],
       reading: [
         "RFC 6749 'The OAuth 2.0 Authorization Framework' and RFC 7636 'Proof Key for Code Exchange'",
-        "OAuth 2.0 Security Best Current Practice (IETF)",
+        "RFC 9700 'Best Current Practice for OAuth 2.0 Security' (2025)",
         "Zanzibar: Google's Consistent, Global Authorization System (USENIX ATC 2019)",
         "OWASP Authentication and Session Management Cheat Sheets"
       ]
@@ -357,7 +357,7 @@ cur.execute("SELECT id, name FROM users WHERE email = %s", (email,))
                           on cross-site POST → request rejected
 </pre>
 <p class="caption">CSRF works because cookies are ambient credentials; SameSite and CSRF tokens break the attack.</p>
-<p>Defences: set session cookies with <code>SameSite=Lax</code> (the default in modern browsers, blocks cookies on cross-site POSTs) or <code>Strict</code>; use anti-CSRF tokens (a random value in the page that the attacker's site cannot read) for state-changing requests; never change state on GET. APIs that authenticate with an <code>Authorization</code> header rather than cookies are not vulnerable to CSRF, because browsers do not add that header automatically.</p>
+<p>Defences: set session cookies explicitly with <code>SameSite=Lax</code> (blocks cookies on cross-site POSTs) or <code>Strict</code>; do not rely on browser defaults, because Chromium-based browsers treat a cookie without the attribute as Lax but Firefox and Safari do not; use anti-CSRF tokens (a random value in the page that the attacker's site cannot read) for state-changing requests; never change state on GET. APIs that authenticate with an <code>Authorization</code> header rather than cookies are not vulnerable to CSRF, because browsers do not add that header automatically.</p>
 
 <h3>Server-side request forgery (SSRF)</h3>
 <p>Any feature where your server fetches a user-supplied URL (link previews, webhooks, "import from URL", PDF rendering) can be aimed at your <em>internal</em> network. The prize is often the cloud metadata endpoint at <code>169.254.169.254</code>, which can return temporary credentials for the server's IAM role. The 2019 Capital One breach, affecting data on roughly 100 million people, involved SSRF against such an endpoint. Defences:</p>
@@ -369,7 +369,7 @@ cur.execute("SELECT id, name FROM users WHERE email = %s", (email,))
 
 <h3>CORS: a relaxation of the same-origin policy, not a firewall</h3>
 <p>The browser's <strong>same-origin policy</strong> stops script on <code>evil.example</code> from <em>reading</em> responses from <code>api.example</code>. <strong>CORS</strong> lets a server opt in to cross-origin reads by returning headers such as <code>Access-Control-Allow-Origin: https://app.example</code>. For non-simple requests (custom headers, JSON bodies, PUT/DELETE) the browser first sends an <code>OPTIONS</code> preflight and only proceeds if the server allows that origin, method and headers.</p>
-<p>Key points: CORS is enforced by browsers only; curl and attackers' servers ignore it, so it is never a substitute for authentication. Never reflect the request's <code>Origin</code> header back while also sending <code>Access-Control-Allow-Credentials: true</code>; that lets any website read authenticated responses. Use an explicit allowlist of origins.</p>
+<p>Key points: CORS is enforced by browsers only; curl and attackers' servers ignore it, so it is never a substitute for authentication. It is not a server-side protection either: simple cross-origin requests (such as a form POST) still reach your server and take effect, and CORS only stops the calling page from reading the response, so it does not prevent CSRF. Never reflect the request's <code>Origin</code> header back while also sending <code>Access-Control-Allow-Credentials: true</code>; that lets any website read authenticated responses. Use an explicit allowlist of origins.</p>
 
 <h3>Validation, least privilege and supply chain</h3>
 <ul>
@@ -581,7 +581,7 @@ cur.execute("SELECT id, name FROM users WHERE email = %s", (email,))
 <ul>
 <li><strong>Lawful basis and purpose limitation:</strong> data collected for one purpose cannot be freely reused for another. Systems need consent and purpose flags that downstream consumers respect.</li>
 <li><strong>Right of access and portability:</strong> export everything you hold about a user in a machine-readable format, which requires knowing where it all is.</li>
-<li><strong>Right to erasure ("right to be forgotten"):</strong> delete personal data on request, without undue delay (GDPR allows about a month in most cases), subject to legal retention exceptions such as invoices kept for tax.</li>
+<li><strong>Right to erasure ("right to be forgotten"):</strong> delete personal data on request, without undue delay (GDPR requires a response within one month, extendable by two further months for complex or numerous requests), subject to legal retention exceptions such as invoices kept for tax.</li>
 <li><strong>Right to opt out of sale/sharing</strong> (CCPA): flags that must propagate to ad and analytics pipelines.</li>
 <li><strong>Data residency and transfer rules:</strong> some customers and laws require data to stay in a region (EU data in EU data centres).</li>
 <li><strong>Breach notification:</strong> GDPR requires notifying the regulator within 72 hours of becoming aware of a qualifying breach, which needs audit logs good enough to know what was accessed.</li>
@@ -628,8 +628,8 @@ ALTER TABLE invoices ENABLE ROW LEVEL SECURITY;
 ALTER TABLE invoices FORCE ROW LEVEL SECURITY;   -- applies to the table owner too
 
 CREATE POLICY tenant_isolation ON invoices
-  USING      (tenant_id = current_setting('app.tenant_id')::uuid)   -- reads
-  WITH CHECK (tenant_id = current_setting('app.tenant_id')::uuid);  -- writes
+  USING      (tenant_id = current_setting('app.tenant_id')::uuid)   -- existing rows: SELECT, UPDATE, DELETE
+  WITH CHECK (tenant_id = current_setting('app.tenant_id')::uuid);  -- new rows: INSERT, UPDATE
 
 -- The app connects as a role WITHOUT superuser or BYPASSRLS.
 -- Per request, inside a transaction (SET LOCAL resets at commit, which
