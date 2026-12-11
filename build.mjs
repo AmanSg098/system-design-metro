@@ -192,6 +192,8 @@ function page({ title, description, url, type = "website", page: kind, id = "", 
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Figtree:wght@400;500;600;700;800&display=swap">
 <link rel="stylesheet" href="${assets["style.css"]}">
+<script>window.va = window.va || function () { (window.vaq = window.vaq || []).push(arguments); };</script>
+<script defer src="/_vercel/insights/script.js"></script>
 ${extraHead}${ld.map(jsonld).join("\n")}
 </head>
 <body data-page="${kind}"${id ? ` data-id="${esc(id)}"` : ""}>
